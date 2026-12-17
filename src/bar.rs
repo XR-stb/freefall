@@ -2188,6 +2188,14 @@ impl BarState {
                 }
             }
             TrayCommand::ShowBar => self.handle_activate(),
+            TrayCommand::OpenSettings => {
+                self.expanded = true;
+                self.pane = Some(BarPane::Settings);
+                self.settings.tab = SettingsTab::General;
+                self.handle_activate()
+            }
+            // UI preferences are applied by BarApp, not the session controller.
+            TrayCommand::SetChinese(_) => TrayCommandEffect::none(),
             TrayCommand::HideBar => {
                 self.bar_visible = false;
                 TrayCommandEffect {
@@ -3466,6 +3474,8 @@ struct BarApp {
     orb: bool,
     #[cfg(windows)]
     clip_size: Option<(i32, i32, i32)>,
+    #[cfg(windows)]
+    drag_anchor: Option<Vec2>,
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
@@ -3522,6 +3532,8 @@ impl BarApp {
             orb: false,
             #[cfg(windows)]
             clip_size: None,
+            #[cfg(windows)]
+            drag_anchor: None,
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
@@ -3651,8 +3663,21 @@ impl BarApp {
         }
     }
 
+    fn set_language(&mut self, ctx: &egui::Context, language: Language) {
+        self.language = language;
+        self.language_error = language.save().is_err();
+        ctx.request_repaint();
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
+            if let BarEvent::Tray(TrayCommand::SetChinese(zh)) = event {
+                self.set_language(ctx, if zh { Language::Zh } else { Language::En });
+                continue;
+            }
+            if matches!(event, BarEvent::Tray(TrayCommand::OpenSettings)) {
+                self.flush_settings(ctx);
+            }
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
             }
@@ -3960,6 +3985,26 @@ impl BarApp {
         }
     }
 
+    fn move_handle(&mut self, response: egui::Response) {
+        let response = response.on_hover_cursor(egui::CursorIcon::Grab);
+        #[cfg(windows)]
+        if response.secondary_clicked() {
+            self.tray.popup();
+        }
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            #[cfg(windows)]
+            {
+                self.drag_anchor = response
+                    .ctx
+                    .input(|i| i.pointer.press_origin())
+                    .map(|pos| pos.to_vec2());
+                response.ctx.request_repaint();
+            }
+            #[cfg(not(windows))]
+            response.ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+
     fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
         let p = self.palette;
         ui.horizontal(|ui| {
@@ -3969,12 +4014,10 @@ impl BarApp {
                     egui::Image::new(&self.mark)
                         .fit_to_exact_size(Vec2::splat(24.0))
                         .alt_text("Freefall")
-                        .sense(Sense::drag()),
+                        .sense(Sense::click_and_drag()),
                 )
                 .on_hover_text(self.language.text("Drag to move"));
-            if mark.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            self.move_handle(mark);
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let tint = if self.state.session_context_dirty() {
                     p.warning_tint()
@@ -4344,15 +4387,14 @@ impl BarApp {
                 egui::Image::new(&self.mark)
                     .fit_to_exact_size(Vec2::splat(26.0))
                     .alt_text("Freefall")
-                    .sense(Sense::drag()),
+                    .sense(Sense::click_and_drag()),
             );
             let title = ui.add(
                 egui::Label::new(RichText::new("Freefall").strong().size(18.0).color(p.text))
-                    .sense(Sense::drag()),
+                    .sense(Sense::click_and_drag()),
             );
-            if wordmark.drag_started() || title.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            self.move_handle(wordmark);
+            self.move_handle(title);
             let mode = if self.state.base_opts.transport() == Transport::Chrome {
                 format!(
                     "{}  /  Chromium · {}",
@@ -4362,7 +4404,11 @@ impl BarApp {
             } else {
                 self.mode_badge().to_owned()
             };
-            let mode_resp = ui.label(RichText::new(mode).size(12.0).color(p.muted));
+            let mode_resp = ui.add(
+                egui::Label::new(RichText::new(mode).size(12.0).color(p.muted))
+                    .sense(Sense::click_and_drag()),
+            );
+            self.move_handle(mode_resp.clone());
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
@@ -4397,11 +4443,12 @@ impl BarApp {
         drag_rect.min.x = drag_left + ui.spacing().item_spacing.x;
         drag_rect.max.x = drag_right - ui.spacing().item_spacing.x;
         if drag_rect.width() > 0.0 {
-            let drag_handle =
-                ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
-            if drag_handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            let drag_handle = ui.interact(
+                drag_rect,
+                ui.scope_id().with("drag_handle"),
+                Sense::click_and_drag(),
+            );
+            self.move_handle(drag_handle);
         }
 
         if self.state.pending_confirm.is_some() {
@@ -5294,9 +5341,7 @@ impl BarApp {
                     p.off_tint()
                 };
                 if button(ui, name, tint, Lead::None, true, ButtonSpec::CHIP).clicked() {
-                    self.language = language;
-                    self.language_error = language.save().is_err();
-                    ui.ctx().request_repaint();
+                    self.set_language(ui.ctx(), language);
                 }
             }
             if self.language_error {
@@ -7424,6 +7469,46 @@ fn clip_bar(frame: &eframe::Frame, radius: f32, last: &mut Option<(i32, i32, i32
     }
 }
 
+// StartDrag is focus-gated by egui-winit. Use the original client grab point
+// and physical screen coordinates, including negative monitor origins.
+#[cfg(windows)]
+fn move_bar(ctx: &egui::Context, frame: &eframe::Frame, anchor: &mut Option<Vec2>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+        WindowsAndMessaging::{
+            GetCursorPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+        },
+    };
+    let Some(grab) = *anchor else { return };
+    let Ok(handle) = frame.window_handle() else {
+        *anchor = None;
+        return;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return;
+    };
+    let mut pt = Default::default();
+    let offset = grab * ctx.pixels_per_point();
+    // SAFETY: the HWND is borrowed from this frame; pt is writable.
+    unsafe {
+        if GetAsyncKeyState(VK_LBUTTON as i32) >= 0 || GetCursorPos(&mut pt) == 0 {
+            *anchor = None;
+            return;
+        }
+        SetWindowPos(
+            win.hwnd.get() as *mut _,
+            std::ptr::null_mut(),
+            pt.x - offset.x.round() as i32,
+            pt.y - offset.y.round() as i32,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+    }
+    ctx.request_repaint_after(Duration::from_millis(8));
+}
+
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
@@ -7555,6 +7640,8 @@ impl eframe::App for BarApp {
             self.orb = false;
         }
         #[cfg(windows)]
+        move_bar(&ctx, _frame, &mut self.drag_anchor);
+        #[cfg(windows)]
         clip_bar(
             _frame,
             ctx.pixels_per_point()
@@ -7586,9 +7673,7 @@ impl eframe::App for BarApp {
                         Stroke::new(2.0, ring),
                     );
                     egui::Image::new(&self.mark).paint_at(ui, rect.shrink(3.0));
-                    if response.drag_started() {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                    }
+                    self.move_handle(response.clone());
                     if response.clicked() {
                         self.orb = false;
                         ctx.request_repaint();
@@ -7920,6 +8005,17 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn tray_settings_restores_the_general_pane_without_connecting() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        state.bar_visible = false;
+        state.settings.tab = SettingsTab::Account;
+        let effect = state.handle_tray_command(TrayCommand::OpenSettings);
+        assert!(effect.focus && effect.visibility == Some(true) && effect.action.is_none());
+        assert!(state.expanded && state.pane == Some(BarPane::Settings));
+        assert!(state.settings.tab == SettingsTab::General);
     }
 
     #[test]

@@ -19,6 +19,8 @@ use crate::session::ConnectionState;
 pub enum TrayCommand {
     /// Toggle control bar visibility (primary click on the tray icon).
     ToggleVisible,
+    OpenSettings,
+    SetChinese(bool),
     /// Explicitly show and focus the control bar.
     ShowBar,
     /// Explicitly hide the control bar to the system tray.
@@ -162,6 +164,13 @@ impl TrayHandle {
         {
             let _ = (runtime, initial, on_command);
             Self { inner: None }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn popup(&self) {
+        if let Some(tray) = &self.inner {
+            tray.popup();
         }
     }
 
@@ -490,6 +499,9 @@ mod windows_impl {
     const MENU_TOGGLE_SESSION: usize = 1002;
     const MENU_TOGGLE_WAKE: usize = 1003;
     const MENU_QUIT: usize = 1004;
+    const MENU_SETTINGS: usize = 1005;
+    const MENU_ZH: usize = 1006;
+    const MENU_EN: usize = 1007;
 
     #[derive(Clone, Copy)]
     struct SendHwnd(HWND);
@@ -539,6 +551,13 @@ mod windows_impl {
                     let _ = thread.join();
                     None
                 }
+            }
+        }
+
+        pub(super) fn popup(&self) {
+            // Use the tray thread and the same popup as a notification-area right click.
+            unsafe {
+                let _ = PostMessageW(self.hwnd.0, WM_TRAY_CALLBACK, 0, WM_CONTEXTMENU as isize);
             }
         }
 
@@ -715,6 +734,21 @@ mod windows_impl {
             };
 
         unsafe {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_SETTINGS,
+                to_wide(lang.text("Settings")).as_ptr(),
+            );
+            let zh = lang == crate::bar::locale::Language::Zh;
+            for (id, label, checked) in [
+                (MENU_ZH, "语言 · 简体中文", zh),
+                (MENU_EN, "Language · English", !zh),
+            ] {
+                let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(menu, flags, id, to_wide(label).as_ptr());
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_VISIBLE, vis_label.as_ptr());
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_SESSION, sess_label.as_ptr());
             let _ = AppendMenuW(menu, wake_flags, MENU_TOGGLE_WAKE, wake_lbl.as_ptr());
@@ -737,6 +771,9 @@ mod windows_impl {
             let _ = DestroyMenu(menu);
 
             let cmd = match selected {
+                MENU_SETTINGS => Some(TrayCommand::OpenSettings),
+                MENU_ZH => Some(TrayCommand::SetChinese(true)),
+                MENU_EN => Some(TrayCommand::SetChinese(false)),
                 MENU_TOGGLE_VISIBLE => Some(if state.bar_visible {
                     TrayCommand::HideBar
                 } else {
