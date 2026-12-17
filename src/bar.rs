@@ -7659,20 +7659,16 @@ impl eframe::App for BarApp {
                 .show(ui, |ui| {
                     let (rect, response) =
                         ui.allocate_exact_size(Vec2::splat(ORB), Sense::click_and_drag());
-                    let ring = if self.state.is_active() {
-                        p.ok
-                    } else if response.hovered() {
-                        p.primary
-                    } else {
-                        p.border
-                    };
-                    ui.painter().circle(
-                        rect.center(),
-                        ORB / 2.0 - 1.0,
-                        p.panel,
-                        Stroke::new(2.0, ring),
-                    );
-                    egui::Image::new(&self.mark).paint_at(ui, rect.shrink(3.0));
+                    // Keep the antialiased icon edge inside the binary Windows
+                    // region. Hover and drag must not paint a second outline.
+                    let face = rect.shrink(1.0);
+                    ui.painter().circle_filled(face.center(), face.width() / 2.0, Color32::WHITE);
+                    egui::Image::new(&self.mark).paint_at(ui, face);
+                    if self.state.is_active() {
+                        let dot = face.center() + Vec2::splat(12.0);
+                        ui.painter().circle_filled(dot, 4.5, Color32::WHITE);
+                        ui.painter().circle_filled(dot, 3.25, p.ok);
+                    }
                     self.move_handle(response.clone());
                     if response.clicked() {
                         self.orb = false;
