@@ -55,7 +55,8 @@ mod x11;
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
-const BAR_WIDTH_COMPACT: f32 = 390.0;
+const BAR_WIDTH_COMPACT: f32 = 452.0;
+const ORB: f32 = 48.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
 const PANEL_RADIUS: u8 = 16;
 const LOG_HEIGHT: f32 = 132.0;
@@ -3446,6 +3447,9 @@ struct BarApp {
     keep_on_top: Option<bool>,
     quitting: bool,
     requested_size: Vec2,
+    orb: bool,
+    #[cfg(windows)]
+    clip_size: Option<(i32, i32, i32)>,
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
@@ -3500,6 +3504,9 @@ impl BarApp {
             last_tray_state: Some(initial_tray),
             quitting: false,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
+            orb: false,
+            #[cfg(windows)]
+            clip_size: None,
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
@@ -3574,6 +3581,7 @@ impl BarApp {
             }
             ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
             if visible {
+                self.orb = false;
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                 if self.keep_on_top == Some(true) {
                     ctx.send_viewport_cmd(ViewportCommand::WindowLevel(
@@ -3651,6 +3659,43 @@ impl BarApp {
             }
         }
 
+        if !hide_on_close
+            && self.tray.is_available()
+            && button(
+                ui,
+                "",
+                p.ghost_tint(),
+                Lead::Eye { visible: false },
+                true,
+                ButtonSpec::CLOSE,
+            )
+            .on_hover_text("Hide to system tray")
+            .clicked()
+        {
+            self.hide_to_tray(ctx);
+        }
+        if button(ui, "−", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE)
+            .on_hover_text("Minimize to taskbar")
+            .clicked()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+        }
+        let can_fold = self.state.pending_confirm.is_none() && !self.state.sign_in.is_visible();
+        if button(
+            ui,
+            "",
+            p.ghost_tint(),
+            Lead::Orb,
+            can_fold,
+            ButtonSpec::CLOSE,
+        )
+        .on_hover_text("Floating ball · drag to move, click to restore")
+        .clicked()
+        {
+            self.flush_settings(ctx);
+            self.orb = true;
+            ctx.request_repaint();
+        }
         let expanded = self.state.expanded;
         let toggle = button(
             ui,
@@ -6241,6 +6286,21 @@ impl BarApp {
         if (size - self.requested_size).abs().max_elem() < 0.5 {
             return;
         }
+        #[cfg(windows)]
+        if (size.x > self.requested_size.x || size.y > self.requested_size.y)
+            && let Some(rect) = ctx.input(|i| i.viewport().outer_rect)
+            && let Some(pos) = clamp_bar_position(
+                BarPosition {
+                    x: rect.left(),
+                    y: rect.top(),
+                },
+                size,
+                &visible_monitor_rects(),
+            )
+            && pos.distance(rect.min) > 0.5
+        {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        }
         self.requested_size = size;
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
@@ -6443,6 +6503,7 @@ enum Lead {
     },
     Spinner,
     Stop,
+    Orb,
     Pane(BarPane),
     Chevron {
         open: bool,
@@ -6619,6 +6680,10 @@ fn button_raw(
                     ],
                     Stroke::new(1.6, tint.text),
                 ));
+            }
+            Lead::Orb => {
+                painter.circle_stroke(center, 5.5, Stroke::new(1.4, tint.text));
+                painter.circle_filled(center, 2.0, tint.text);
             }
             Lead::Pane(pane) => {
                 let stroke = Stroke::new(1.35, tint.text);
@@ -7071,6 +7136,57 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     ctx.set_visuals(visuals);
 }
 
+// Clip the actual HWND, not just the painted panel. Some Windows OpenGL
+// drivers leave an opaque rectangle behind transparent egui corners.
+#[cfg(windows)]
+fn clip_bar(frame: &eframe::Frame, radius: f32, last: &mut Option<(i32, i32, i32)>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Graphics::{
+            Dwm::*,
+            Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+        },
+        UI::WindowsAndMessaging::{GetWindowRect, IsIconic},
+    };
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win.hwnd.get() as *mut _;
+    let mut rect = Default::default();
+    // SAFETY: hwnd belongs to this frame, and the attributes are 32-bit values.
+    unsafe {
+        if IsIconic(hwnd) != 0 || GetWindowRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let d = ((2.0 * radius).round() as i32).min(w).min(h);
+        if d <= 0 || *last == Some((w, h, d)) {
+            return;
+        }
+        if last.is_none() {
+            for (attr, value) in [
+                (DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND as u32),
+                (DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE),
+            ] {
+                // Older versions of Windows may not support these hints.
+                DwmSetWindowAttribute(hwnd, attr as u32, std::ptr::from_ref(&value).cast(), 4);
+            }
+        }
+        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+        if !region.is_null() {
+            // Windows takes ownership only on success.
+            if SetWindowRgn(hwnd, region, 1) == 0 {
+                DeleteObject(region);
+            } else {
+                *last = Some((w, h, d));
+            }
+        }
+    }
+}
+
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
@@ -7195,6 +7311,55 @@ impl eframe::App for BarApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
+        if self.state.pending_confirm.is_some()
+            || self.state.sign_in.is_visible()
+            || self.state.double_escape.armed_at(now)
+        {
+            self.orb = false;
+        }
+        #[cfg(windows)]
+        clip_bar(
+            _frame,
+            ctx.pixels_per_point()
+                * if self.orb {
+                    ORB / 2.0
+                } else {
+                    PANEL_RADIUS as f32
+                },
+            &mut self.clip_size,
+        );
+        if self.orb {
+            self.fit_size(&ctx, ORB, ORB);
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    let (rect, response) =
+                        ui.allocate_exact_size(Vec2::splat(ORB), Sense::click_and_drag());
+                    let ring = if self.state.is_active() {
+                        p.ok
+                    } else if response.hovered() {
+                        p.primary
+                    } else {
+                        p.border
+                    };
+                    ui.painter().circle(
+                        rect.center(),
+                        ORB / 2.0 - 1.0,
+                        p.panel,
+                        Stroke::new(2.0, ring),
+                    );
+                    egui::Image::new(&self.mark).paint_at(ui, rect.shrink(10.0));
+                    if response.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                    if response.clicked() {
+                        self.orb = false;
+                        ctx.request_repaint();
+                    }
+                });
+            self.sync_tray();
+            return;
+        }
         let expanded = self.state.expanded;
         // The window is transparent; the rounded panel is the only visible surface.
         let panel_frame = Frame::new()
