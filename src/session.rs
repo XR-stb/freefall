@@ -728,6 +728,20 @@ impl Session<'_> {
                 }
                 "log" => {
                     let message = packet["message"].as_str().unwrap_or_default();
+                    // The page echoes raw data-channel events and text for its
+                    // debug console. Do not copy these into the native bar log.
+                    if self.opts.bar
+                        && self.opts.transport() == Transport::Chrome
+                        && !matches!(
+                            message,
+                            "[RTC] Selected transport: tcp"
+                                | "[RTC] Selected transport: udp"
+                                | "[DC] OPEN"
+                                | "[DC] CLOSED"
+                        )
+                    {
+                        continue;
+                    }
                     log(self.trace, message);
                     self.notify(SessionEvent::Log(message.to_owned()));
                 }
@@ -814,11 +828,15 @@ impl Session<'_> {
                         self.touch();
                     }
                     let elapsed = self.start.elapsed().as_secs_f64();
-                    println!(
-                        "[{elapsed:5.2}s] [SKYDIVE -> CLIENT] {}: {}",
-                        marker_text(kind),
-                        marker_text(&raw.chars().take(500).collect::<String>())
-                    );
+                    if self.opts.bar && self.opts.transport() == Transport::Chrome {
+                        println!("[{elapsed:5.2}s] [SKYDIVE -> CLIENT] {}", marker_text(kind));
+                    } else {
+                        println!(
+                            "[{elapsed:5.2}s] [SKYDIVE -> CLIENT] {}: {}",
+                            marker_text(kind),
+                            marker_text(&raw.chars().take(500).collect::<String>())
+                        );
+                    }
                     let command = match kind {
                         "session.created" => {
                             self.ready.send_replace(true);
@@ -2549,7 +2567,14 @@ mod tests {
 
     #[tokio::test]
     async fn control_channel_dispatches_text_overlay_clear_and_disconnect() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--bar"]);
+        for transport in ["rust", "chrome"] {
+            check_bar_controls(transport).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_bar_controls(transport: &str) -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--transport", transport]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
@@ -2558,6 +2583,14 @@ mod tests {
         let session = session.with_observer(obs_tx);
 
         let driver = async {
+            if transport == "chrome" {
+                peer.incoming
+                    .send(json!({"kind":"log","message":"[SKYDIVE TEXT] private-test"}))
+                    .await?;
+                peer.incoming
+                    .send(json!({"kind":"log","message":"[RTC] Selected transport: tcp"}))
+                    .await?;
+            }
             receive(&peer, json!({"type":"session.created"})).await?;
             let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
                 panic!("expected initial frame")
@@ -2619,8 +2652,13 @@ mod tests {
         let mut saw_connected = false;
         let mut saw_reply = false;
         let mut saw_cleared = false;
+        let mut saw_protocol = false;
         while let Ok(ev) = obs_rx.try_recv() {
             match ev {
+                SessionEvent::Log(line) => {
+                    assert!(!line.contains("private-test"));
+                    saw_protocol |= line == "[RTC] Selected transport: tcp";
+                }
                 SessionEvent::State(ConnectionState::Connected) => saw_connected = true,
                 SessionEvent::Reply(text) if text == "Look on the left" => saw_reply = true,
                 SessionEvent::Cleared => saw_cleared = true,
@@ -2630,6 +2668,7 @@ mod tests {
         assert!(saw_connected);
         assert!(saw_reply);
         assert!(saw_cleared);
+        assert_eq!(saw_protocol, transport == "chrome");
         Ok(())
     }
 

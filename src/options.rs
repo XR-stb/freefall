@@ -239,7 +239,7 @@ pub struct Options {
     /// Run an offline click-through ink overlay demo without an account.
     #[arg(long)]
     pub demo: bool,
-    /// Launch the native floating desktop control bar (Rust).
+    /// Launch the native floating bar. Use --transport chrome for a text-only Chromium peer.
     #[arg(long)]
     pub bar: bool,
     /// Color scheme for --bar (defaults to config.toml or light).
@@ -865,10 +865,6 @@ impl Options {
             "--bar cannot be combined with --probe, --ui, or --interactive"
         );
         ensure!(
-            !self.bar || self.transport() == Transport::Rust,
-            "--bar requires --transport rust"
-        );
-        ensure!(
             !self.system_audio() || (self.mode.is_desktop() && self.transport() == Transport::Rust),
             "--system-audio requires --mode linux or --mode windows and the native Rust transport"
         );
@@ -1432,7 +1428,9 @@ mod tests {
             &["--bar", "--ui"],
             &["--bar", "--interactive"],
             &["--bar", "--probe"],
-            &["--bar", "--transport", "chrome"],
+            &["--bar", "--transport", "chrome", "--mic"],
+            &["--bar", "--transport", "chrome", "--system-audio"],
+            &["--bar", "--transport", "chrome", "--wake-word"],
             &["--wake-word", "--demo"],
             &["--wake-word", "--ui"],
             &["--wake-word", "--interactive"],
