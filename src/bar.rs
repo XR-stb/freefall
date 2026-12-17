@@ -30,7 +30,6 @@ use crate::{
         Backend,
         capture::{Compositor, WindowsMonitorInfo, current_compositor},
     },
-    brand,
     config::{
         ConfigFile, PLANNER_INTERVAL, PlannerConfig, REASONING_EFFORTS, ReviewChange,
         WakeWordSetting, WakeWordTable, default_state_dir, display_path, format_argv, parse_argv,
@@ -3435,8 +3434,7 @@ fn should_emit_bar_input(
 struct BarApp {
     state: BarState,
     palette: Palette,
-    wordmark_light: egui::TextureHandle,
-    wordmark_dark: egui::TextureHandle,
+    icon_error: bool,
     mark: egui::TextureHandle,
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<BarEvent>,
@@ -3461,8 +3459,6 @@ impl BarApp {
     #[allow(clippy::too_many_arguments)]
     fn new(
         opts: Options,
-        wordmark_light: egui::TextureHandle,
-        wordmark_dark: egui::TextureHandle,
         mark: egui::TextureHandle,
         actions: mpsc::UnboundedSender<BarAction>,
         events: mpsc::UnboundedReceiver<BarEvent>,
@@ -3493,8 +3489,7 @@ impl BarApp {
             palette,
             keep_on_top,
             state,
-            wordmark_light,
-            wordmark_dark,
+            icon_error: false,
             mark,
             actions,
             events,
@@ -3515,12 +3510,40 @@ impl BarApp {
         }
     }
 
-    fn active_wordmark(&self) -> &egui::TextureHandle {
-        if self.palette.dark {
-            &self.wordmark_dark
-        } else {
-            &self.wordmark_light
-        }
+    fn icon_settings(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Image::new(&self.mark).fit_to_exact_size(Vec2::splat(28.0)));
+            ui.label(
+                RichText::new("Bar & ball   ·   Drop a PNG or JPEG here (up to 4 MB)")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            let reset = button(
+                ui,
+                "Reset icon",
+                p.secondary_tint(),
+                Lead::None,
+                true,
+                ButtonSpec::CHIP,
+            )
+            .clicked();
+            let dropped = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()));
+            if reset || dropped.is_some() {
+                match save_bar_icon(dropped.as_deref()) {
+                    Ok(image) => {
+                        self.mark.set(image, egui::TextureOptions::LINEAR);
+                        self.icon_error = false;
+                    }
+                    Err(_) => self.icon_error = true,
+                }
+            }
+            if self.icon_error {
+                ui.colored_label(
+                    p.red_text,
+                    "Could not save icon. Try a local PNG or JPEG up to 2048 × 2048.",
+                );
+            }
+        });
     }
 
     fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
@@ -4283,12 +4306,16 @@ impl BarApp {
         let header = ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::ACTION.height);
             let wordmark = ui.add(
-                egui::Image::new(self.active_wordmark())
-                    .max_height(25.0)
+                egui::Image::new(&self.mark)
+                    .fit_to_exact_size(Vec2::splat(26.0))
                     .alt_text("Freefall")
                     .sense(Sense::drag()),
             );
-            if wordmark.drag_started() {
+            let title = ui.add(
+                egui::Label::new(RichText::new("Freefall").strong().size(18.0).color(p.text))
+                    .sense(Sense::drag()),
+            );
+            if wordmark.drag_started() || title.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
             let mode = if self.state.base_opts.transport() == Transport::Chrome {
@@ -5168,6 +5195,7 @@ impl BarApp {
                 self.apply_saved_config(ui.ctx(), &cfg);
             }
         });
+        self.icon_settings(ui, p);
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
@@ -7348,7 +7376,7 @@ impl eframe::App for BarApp {
                         p.panel,
                         Stroke::new(2.0, ring),
                     );
-                    egui::Image::new(&self.mark).paint_at(ui, rect.shrink(10.0));
+                    egui::Image::new(&self.mark).paint_at(ui, rect.shrink(3.0));
                     if response.drag_started() {
                         ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                     }
@@ -7423,10 +7451,79 @@ impl eframe::App for BarApp {
     }
 }
 
+const WING_ICON: &[u8] = include_bytes!("brand/wing.png");
+
+fn read_bar_icon(path: &Path) -> Result<egui::ColorImage> {
+    use std::io::Read;
+    const MAX: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(path)?;
+    anyhow::ensure!(file.metadata()?.is_file());
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX);
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    anyhow::ensure!(matches!(
+        reader.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+    ));
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader.decode()?;
+    let side = decoded.width().min(decoded.height());
+    let mut icon = decoded
+        .crop_imm(
+            (decoded.width() - side) / 2,
+            (decoded.height() - side) / 2,
+            side,
+            side,
+        )
+        .resize_exact(256, 256, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    for (x, y, pixel) in icon.enumerate_pixels_mut() {
+        let coverage = (128.0 - (x as f32 - 127.5).hypot(y as f32 - 127.5)).clamp(0.0, 1.0);
+        pixel[3] = (pixel[3] as f32 * coverage).round() as u8;
+    }
+    Ok(egui::ColorImage::from_rgba_unmultiplied([256, 256], &icon))
+}
+
+fn save_bar_icon(source: Option<&Path>) -> Result<egui::ColorImage> {
+    let dir = default_state_dir().context("No local state folder")?;
+    let target = dir.join("bar-icon.png");
+    if let Some(path) = source {
+        let icon = read_bar_icon(path)?;
+        let rgba: Vec<u8> = icon
+            .pixels()
+            .iter()
+            .flat_map(|c| c.to_srgba_unmultiplied())
+            .collect();
+        std::fs::create_dir_all(&dir)?;
+        let mut tmp = NamedTempFile::new_in(&dir)?;
+        image::write_buffer_with_format(
+            tmp.as_file_mut(),
+            &rgba,
+            256,
+            256,
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::Png,
+        )?;
+        tmp.persist(target)?;
+        Ok(icon)
+    } else {
+        if target.try_exists()? {
+            std::fs::remove_file(target)?;
+        }
+        load_png(WING_ICON)
+    }
+}
+
+#[cfg(test)]
 fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
     load_png(match theme {
-        BarTheme::Light => brand::WORDMARK,
-        BarTheme::Dark => brand::WORDMARK_DARK,
+        BarTheme::Light => crate::brand::WORDMARK,
+        BarTheme::Dark => crate::brand::WORDMARK_DARK,
     })
 }
 
@@ -7461,10 +7558,11 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         }
     };
 
-    let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
-    let wordmark_light = load_wordmark(BarTheme::Light)?;
-    let wordmark_dark = load_wordmark(BarTheme::Dark)?;
-    let mark = load_png(brand::ICON)?;
+    let icon = eframe::icon_data::from_png_bytes(WING_ICON)?;
+    let mark = default_state_dir()
+        .and_then(|dir| read_bar_icon(&dir.join("bar-icon.png")).ok())
+        .map(Ok)
+        .unwrap_or_else(|| load_png(WING_ICON))?;
     let trace = Trace::open(opts.trace.as_deref())?;
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -7550,16 +7648,6 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         Box::new(move |cc| {
             configure_visuals(&cc.egui_ctx, &palette);
             crate::fonts::install(&cc.egui_ctx);
-            let wordmark_light = cc.egui_ctx.load_texture(
-                "freefall-wordmark-light",
-                wordmark_light,
-                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-            );
-            let wordmark_dark = cc.egui_ctx.load_texture(
-                "freefall-wordmark-dark",
-                wordmark_dark,
-                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-            );
             let mark = cc.egui_ctx.load_texture(
                 "freefall-mark",
                 mark,
@@ -7567,8 +7655,6 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             );
             Ok(Box::new(BarApp::new(
                 opts,
-                wordmark_light,
-                wordmark_dark,
                 mark,
                 action_tx,
                 event_rx,
@@ -7593,6 +7679,24 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn custom_icon_is_round_and_bad_input_is_rejected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("picture.png");
+        image::RgbaImage::from_pixel(100, 50, image::Rgba([255u8, 0, 0, 255])).save(&path)?;
+        let icon = read_bar_icon(&path)?;
+        assert_eq!(icon.resolution(), [256, 256]);
+        assert_eq!(icon[(0, 0)], Color32::TRANSPARENT);
+        assert_eq!(icon[(128, 128)], Color32::RED);
+        std::fs::write(&path, b"bad")?;
+        assert!(read_bar_icon(&path).is_err());
+        image::RgbaImage::new(2048, 1).save(&path)?;
+        assert!(read_bar_icon(&path).is_ok());
+        image::RgbaImage::new(2049, 1).save(&path)?;
+        assert!(read_bar_icon(&path).is_err());
+        Ok(())
+    }
 
     #[test]
     fn wordmark_background_blends_into_both_panels() -> Result<()> {

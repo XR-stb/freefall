@@ -431,8 +431,6 @@ mod tests {
         let (tx, mut actions) = mpsc::unbounded_channel();
         let mut app = BarApp::new(
             opts,
-            logo.clone(),
-            logo.clone(),
             logo,
             tx,
             mpsc::unbounded_channel().1,
