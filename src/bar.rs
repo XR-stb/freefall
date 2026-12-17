@@ -3456,6 +3456,99 @@ fn should_emit_bar_input(
     true
 }
 
+#[derive(Default)]
+struct AutoFold {
+    pending: Option<(bool, Instant)>,
+    focused: bool,
+    wait_for_exit: bool,
+}
+
+impl AutoFold {
+    fn hold_ball(&mut self) {
+        self.pending = None;
+        self.wait_for_exit = true;
+    }
+
+    fn update(
+        &mut self,
+        now: Instant,
+        ball: bool,
+        inside: bool,
+        focused: bool,
+        busy: bool,
+        editing: bool,
+    ) -> (bool, Option<Duration>) {
+        let gained = focused && !self.focused;
+        self.focused = focused;
+        if !inside && !busy {
+            self.wait_for_exit = false;
+        }
+        if busy {
+            self.pending = None;
+            return (ball, None);
+        }
+        if ball && gained && !self.wait_for_exit {
+            self.pending = None;
+            return (false, None);
+        }
+        let target = if ball {
+            !inside || self.wait_for_exit
+        } else {
+            !inside && !(focused && editing)
+        };
+        if target == ball {
+            self.pending = None;
+            return (ball, None);
+        }
+        let delay = Duration::from_millis(if target { 450 } else { 160 });
+        let deadline = match self.pending {
+            Some((next, at)) if next == target => at,
+            _ => now + delay,
+        };
+        if now >= deadline {
+            self.pending = None;
+            (target, None)
+        } else {
+            self.pending = Some((target, deadline));
+            (ball, Some(deadline - now))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn cursor_over_bar(frame: &eframe::Frame) -> Option<bool> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+    let RawWindowHandle::Win32(win) = frame.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let mut point = Default::default();
+    // SAFETY: the cursor position is in physical desktop coordinates; the
+    // returned HWND is only compared with this frame's borrowed handle.
+    unsafe {
+        if GetCursorPos(&mut point) == 0 {
+            return None;
+        }
+        Some(WindowFromPoint(point) == win.hwnd.get() as *mut _)
+    }
+}
+
+#[cfg(windows)]
+fn native_menu_open() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GetGUIThreadInfo,
+    };
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: zero selects the foreground thread, info has the documented size.
+    unsafe {
+        GetGUIThreadInfo(0, &mut info) != 0
+            && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0
+    }
+}
+
 struct BarApp {
     state: BarState,
     palette: Palette,
@@ -3473,6 +3566,8 @@ struct BarApp {
     quitting: bool,
     requested_size: Vec2,
     orb: bool,
+    auto_fold: AutoFold,
+    prompt_focused: bool,
     #[cfg(windows)]
     clip_size: Option<(i32, i32, i32)>,
     #[cfg(windows)]
@@ -3535,6 +3630,8 @@ impl BarApp {
             quitting: false,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             orb: false,
+            auto_fold: AutoFold::default(),
+            prompt_focused: false,
             #[cfg(windows)]
             clip_size: None,
             #[cfg(windows)]
@@ -3697,6 +3794,7 @@ impl BarApp {
                 if fold && self.state.pending_confirm.is_none() && !self.state.sign_in.is_visible()
                 {
                     self.flush_settings(ctx);
+                    self.auto_fold.hold_ball();
                     self.orb = true;
                 }
             }
@@ -3797,6 +3895,7 @@ impl BarApp {
             .clicked()
             {
                 self.flush_settings(ctx);
+                self.auto_fold.hold_ball();
                 self.orb = true;
                 ctx.request_repaint();
             }
@@ -3916,6 +4015,7 @@ impl BarApp {
             self.dictate_focus = Some(input.id);
             ui.ctx().request_repaint();
         }
+        self.prompt_focused = input.has_focus();
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (enter_pressed || send_clicked)
             && let Some(action) = self.state.submit_prompt()
@@ -4054,6 +4154,9 @@ impl BarApp {
         if response.drag_started_by(egui::PointerButton::Primary) {
             #[cfg(windows)]
             {
+                if self.orb {
+                    self.auto_fold.hold_ball();
+                }
                 self.drag_anchor = response
                     .ctx
                     .input(|i| i.pointer.press_origin())
@@ -4069,14 +4172,12 @@ impl BarApp {
         let p = self.palette;
         ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::SEND.height);
-            let mark = ui
-                .add(
-                    egui::Image::new(&self.mark)
-                        .fit_to_exact_size(Vec2::splat(24.0))
-                        .alt_text("Freefall")
-                        .sense(Sense::click_and_drag()),
-                )
-                .on_hover_text(self.language.text("Drag to move"));
+            let mark = ui.add(
+                egui::Image::new(&self.mark)
+                    .fit_to_exact_size(Vec2::splat(24.0))
+                    .alt_text("Freefall")
+                    .sense(Sense::click_and_drag()),
+            );
             self.move_handle(mark);
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let tint = if self.state.session_context_dirty() {
@@ -7500,7 +7601,12 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
 // Clip the actual HWND, not just the painted panel. Some Windows OpenGL
 // drivers leave an opaque rectangle behind transparent egui corners.
 #[cfg(windows)]
-fn clip_bar(frame: &eframe::Frame, radius: f32, last: &mut Option<(i32, i32, i32)>) {
+fn clip_bar(
+    frame: &eframe::Frame,
+    radius: f32,
+    visible: Option<Vec2>,
+    last: &mut Option<(i32, i32, i32)>,
+) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::{
         Graphics::{
@@ -7523,6 +7629,9 @@ fn clip_bar(frame: &eframe::Frame, radius: f32, last: &mut Option<(i32, i32, i32
             return;
         }
         let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (w, h) = visible.map_or((w, h), |v| {
+            (w.min(v.x.round() as i32), h.min(v.y.round() as i32))
+        });
         let d = ((2.0 * radius).round() as i32).min(w).min(h);
         if d <= 0 || *last == Some((w, h, d)) {
             return;
@@ -7776,26 +7885,90 @@ impl eframe::App for BarApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        if self.state.pending_confirm.is_some()
+        let must_show = self.state.pending_confirm.is_some()
             || self.state.sign_in.is_visible()
             || self.state.double_escape.armed_at(now)
-        {
+            || self
+                .state
+                .planner_status
+                .as_ref()
+                .is_some_and(|s| s.awaiting_reply);
+        let (inside, focused, pressed, minimized) = ctx.input(|i| {
+            (
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| i.content_rect().contains(pos)),
+                i.focused,
+                i.pointer.any_down() || !i.raw.hovered_files.is_empty(),
+                i.viewport().minimized.unwrap_or(false),
+            )
+        });
+        #[cfg(windows)]
+        let inside = if self.state.bar_visible && !minimized {
+            // A re-entry at identical client coordinates can be coalesced by
+            // the event loop. Recheck even when no pointer movement arrived.
+            ctx.request_repaint_after(Duration::from_millis(120));
+            cursor_over_bar(_frame).unwrap_or(inside)
+        } else {
+            false
+        };
+        #[cfg(windows)]
+        let blocked = self.drag_anchor.is_some() || native_menu_open();
+        #[cfg(not(windows))]
+        let blocked = false;
+        let busy = blocked
+            || pressed
+            || must_show
+            || minimized
+            || !self.state.bar_visible
+            || egui::Popup::is_any_open(&ctx);
+        let editing = self.prompt_focused || (self.state.expanded && self.state.pane.is_some());
+        let (fold, delay) = self
+            .auto_fold
+            .update(now, self.orb, inside, focused, busy, editing);
+        if let Some(delay) = delay {
+            ctx.request_repaint_after(delay);
+        }
+        if blocked {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if must_show {
             self.orb = false;
+        } else if self.orb != fold {
+            if fold {
+                self.flush_settings(&ctx);
+            }
+            self.orb = fold;
+            ctx.request_repaint();
         }
         #[cfg(windows)]
         move_bar(&ctx, _frame, &mut self.drag_anchor);
+        // Resize the native window at the endpoints only. The painted face
+        // and the Windows hit region follow the same eased reveal in between.
+        let progress = ctx.animate_bool_with_time(
+            egui::Id::unique("freefall-orb-reveal"),
+            !self.orb,
+            if must_show { 0.0 } else { 0.20 },
+        );
+        let t = if must_show {
+            1.0
+        } else {
+            progress * progress * (3.0 - 2.0 * progress)
+        };
+        let ball = self.orb && t <= 0.0;
+        let moving = !ball && t < 1.0;
+        let bounds = ui.max_rect();
+        let size = egui::lerp(Vec2::splat(ORB)..=bounds.size(), t);
+        let face_rect = egui::Rect::from_min_size(bounds.min, size);
+        let radius = egui::lerp(ORB / 2.0..=PANEL_RADIUS as f32, t);
         #[cfg(windows)]
         clip_bar(
             _frame,
-            ctx.pixels_per_point()
-                * if self.orb {
-                    ORB / 2.0
-                } else {
-                    PANEL_RADIUS as f32
-                },
+            ctx.pixels_per_point() * radius,
+            (moving || ball).then_some(size * ctx.pixels_per_point()),
             &mut self.clip_size,
         );
-        if self.orb {
+        if ball {
             self.fit_size(&ctx, ORB, ORB);
             egui::CentralPanel::default()
                 .frame(Frame::NONE)
@@ -7824,9 +7997,30 @@ impl eframe::App for BarApp {
         }
         let expanded = self.state.expanded;
         // The window is transparent; the rounded panel is the only visible surface.
+        if moving {
+            ctx.request_repaint();
+            ui.painter().rect(
+                face_rect,
+                radius,
+                mix(Color32::WHITE, p.panel, t),
+                Stroke::new(1.0, p.border.gamma_multiply(t)),
+                StrokeKind::Inside,
+            );
+        }
         let panel_frame = Frame::new()
-            .fill(p.panel)
-            .stroke(Stroke::new(1.0, p.border))
+            .fill(if moving {
+                Color32::TRANSPARENT
+            } else {
+                p.panel
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if moving {
+                    Color32::TRANSPARENT
+                } else {
+                    p.border
+                },
+            ))
             .corner_radius(CornerRadius::same(PANEL_RADIUS))
             .inner_margin(if expanded {
                 Margin::symmetric(16, 12)
@@ -7838,6 +8032,13 @@ impl eframe::App for BarApp {
         let content_height = egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
+                if moving {
+                    ui.set_clip_rect(ui.clip_rect().intersect(face_rect.shrink(2.0)));
+                    ui.set_opacity(t);
+                    if self.orb || t < 0.65 {
+                        ui.disable();
+                    }
+                }
                 // The panel's own min_rect already spans the window, so measure a
                 // nested scope or the bar could never shrink.
                 ui.scope(|ui| {
@@ -7871,7 +8072,28 @@ impl eframe::App for BarApp {
         } else {
             BAR_WIDTH_COMPACT
         };
-        self.fit_size(&ctx, width, content_height + chrome_height);
+        if moving {
+            let start = bounds.min + Vec2::splat(ORB / 2.0);
+            let end = bounds.min
+                + if expanded {
+                    Vec2::new(30.0, 28.0)
+                } else {
+                    Vec2::new(23.0, 27.0)
+                };
+            let icon = egui::Rect::from_center_size(
+                start.lerp(end, t),
+                Vec2::splat(egui::lerp(
+                    (ORB - 2.0)..=if expanded { 26.0 } else { 24.0 },
+                    t,
+                )),
+            );
+            egui::Image::new(&self.mark)
+                .tint(Color32::WHITE.gamma_multiply(1.0 - t))
+                .paint_at(ui, icon);
+        }
+        if !self.orb {
+            self.fit_size(&ctx, width, content_height + chrome_height);
+        }
         self.sync_tray();
     }
 
@@ -8145,6 +8367,37 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn auto_fold_debounces_and_preserves_edits() {
+        let mut a = AutoFold::default();
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        assert!(!a.update(t, false, false, false, false, false).0);
+        assert!(!a.update(at(300), false, true, false, false, false).0);
+        assert!(!a.update(at(500), false, false, false, false, false).0);
+        assert!(a.update(at(960), false, false, false, false, false).0);
+        assert!(a.update(at(970), true, true, false, false, false).0);
+        assert!(!a.update(at(1140), true, true, false, false, false).0);
+        assert_eq!(
+            a.update(at(1200), false, false, true, false, true),
+            (false, None)
+        );
+        assert_eq!(
+            a.update(at(1900), false, false, false, true, false),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn manual_fold_and_drag_require_a_fresh_entry() {
+        let mut a = AutoFold::default();
+        let now = Instant::now();
+        a.hold_ball();
+        assert_eq!(a.update(now, true, true, true, false, false), (true, None));
+        assert!(a.update(now, true, false, false, false, false).0);
+        assert!(!a.update(now, true, false, true, false, false).0);
     }
 
     #[test]
