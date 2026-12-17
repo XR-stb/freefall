@@ -283,6 +283,13 @@ impl Language {
             }
             "For the next connection" => "下次连接时生效",
             "Connecting…" => "正在连接…",
+            "Floating ball" => "缩成悬浮球",
+            "More" => "更多 · 设置、语言和窗口",
+            "Windows voice typing (Win+H) · review before sending" => {
+                "Windows 语音听写（Win+H）· 确认文字后按回车发送"
+            }
+            "Click the input and press Win+H to dictate." => "请点输入框，再按 Win+H 听写。",
+            "Text & dictation" => "文字与听写",
             _ => source,
         }
     }

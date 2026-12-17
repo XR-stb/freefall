@@ -21,6 +21,8 @@ pub enum TrayCommand {
     ToggleVisible,
     OpenSettings,
     SetChinese(bool),
+    FoldToBall,
+    Minimize,
     /// Explicitly show and focus the control bar.
     ShowBar,
     /// Explicitly hide the control bar to the system tray.
@@ -502,6 +504,8 @@ mod windows_impl {
     const MENU_SETTINGS: usize = 1005;
     const MENU_ZH: usize = 1006;
     const MENU_EN: usize = 1007;
+    const MENU_BALL: usize = 1008;
+    const MENU_MINIMIZE: usize = 1009;
 
     #[derive(Clone, Copy)]
     struct SendHwnd(HWND);
@@ -749,6 +753,20 @@ mod windows_impl {
                 let _ = AppendMenuW(menu, flags, id, to_wide(label).as_ptr());
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                MENU_BALL,
+                to_wide(lang.text("Floating ball")).as_ptr(),
+            );
+            if state.bar_visible {
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    MENU_MINIMIZE,
+                    to_wide(lang.text("Minimize to taskbar")).as_ptr(),
+                );
+            }
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_VISIBLE, vis_label.as_ptr());
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_SESSION, sess_label.as_ptr());
             let _ = AppendMenuW(menu, wake_flags, MENU_TOGGLE_WAKE, wake_lbl.as_ptr());
@@ -772,6 +790,8 @@ mod windows_impl {
 
             let cmd = match selected {
                 MENU_SETTINGS => Some(TrayCommand::OpenSettings),
+                MENU_BALL => Some(TrayCommand::FoldToBall),
+                MENU_MINIMIZE => Some(TrayCommand::Minimize),
                 MENU_ZH => Some(TrayCommand::SetChinese(true)),
                 MENU_EN => Some(TrayCommand::SetChinese(false)),
                 MENU_TOGGLE_VISIBLE => Some(if state.bar_visible {

@@ -2195,7 +2195,8 @@ impl BarState {
                 self.handle_activate()
             }
             // UI preferences are applied by BarApp, not the session controller.
-            TrayCommand::SetChinese(_) => TrayCommandEffect::none(),
+            TrayCommand::SetChinese(_) | TrayCommand::Minimize => TrayCommandEffect::none(),
+            TrayCommand::FoldToBall => self.handle_activate(),
             TrayCommand::HideBar => {
                 self.bar_visible = false;
                 TrayCommandEffect {
@@ -3476,6 +3477,10 @@ struct BarApp {
     clip_size: Option<(i32, i32, i32)>,
     #[cfg(windows)]
     drag_anchor: Option<Vec2>,
+    #[cfg(windows)]
+    dictate_clicked: bool,
+    #[cfg(windows)]
+    dictate_focus: Option<egui::Id>,
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
@@ -3534,6 +3539,10 @@ impl BarApp {
             clip_size: None,
             #[cfg(windows)]
             drag_anchor: None,
+            #[cfg(windows)]
+            dictate_clicked: false,
+            #[cfg(windows)]
+            dictate_focus: None,
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
@@ -3671,6 +3680,11 @@ impl BarApp {
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
+            if matches!(event, BarEvent::Tray(TrayCommand::Minimize)) {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                continue;
+            }
+            let fold = matches!(event, BarEvent::Tray(TrayCommand::FoldToBall));
             if let BarEvent::Tray(TrayCommand::SetChinese(zh)) = event {
                 self.set_language(ctx, if zh { Language::Zh } else { Language::En });
                 continue;
@@ -3680,6 +3694,11 @@ impl BarApp {
             }
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
+                if fold && self.state.pending_confirm.is_none() && !self.state.sign_in.is_visible()
+                {
+                    self.flush_settings(ctx);
+                    self.orb = true;
+                }
             }
         }
     }
@@ -3713,63 +3732,74 @@ impl BarApp {
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
         let p = self.palette;
         ui.spacing_mut().item_spacing.x = 6.0;
-        let hide_on_close =
-            self.state.close_behavior(self.tray.is_available()) == CloseBehavior::HideToTray;
-        let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
-        if close
-            .on_hover_text(if hide_on_close {
-                self.language.text("Hide to system tray")
-            } else {
-                self.language.text("Close control bar")
-            })
-            .clicked()
-        {
-            if hide_on_close {
-                self.hide_to_tray(ctx);
-            } else {
-                self.quit_app(ctx);
+        let compact_menu = cfg!(windows) && !self.state.expanded && self.tray.is_available();
+        if compact_menu {
+            #[cfg(windows)]
+            if button(ui, "", p.ghost_tint(), Lead::More, true, ButtonSpec::CLOSE)
+                .on_hover_text(self.language.text("More"))
+                .clicked()
+            {
+                self.tray.popup();
             }
-        }
+        } else {
+            let hide_on_close =
+                self.state.close_behavior(self.tray.is_available()) == CloseBehavior::HideToTray;
+            let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
+            if close
+                .on_hover_text(if hide_on_close {
+                    self.language.text("Hide to system tray")
+                } else {
+                    self.language.text("Close control bar")
+                })
+                .clicked()
+            {
+                if hide_on_close {
+                    self.hide_to_tray(ctx);
+                } else {
+                    self.quit_app(ctx);
+                }
+            }
 
-        if !hide_on_close
-            && self.tray.is_available()
-            && button(
+            if !hide_on_close
+                && self.tray.is_available()
+                && button(
+                    ui,
+                    "",
+                    p.ghost_tint(),
+                    Lead::Eye { visible: false },
+                    true,
+                    ButtonSpec::CLOSE,
+                )
+                .on_hover_text(self.language.text("Hide to system tray"))
+                .clicked()
+            {
+                self.hide_to_tray(ctx);
+            }
+            if button(ui, "−", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE)
+                .on_hover_text(self.language.text("Minimize to taskbar"))
+                .clicked()
+            {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            }
+            let can_fold = self.state.pending_confirm.is_none() && !self.state.sign_in.is_visible();
+            if button(
                 ui,
                 "",
                 p.ghost_tint(),
-                Lead::Eye { visible: false },
-                true,
+                Lead::Orb,
+                can_fold,
                 ButtonSpec::CLOSE,
             )
-            .on_hover_text(self.language.text("Hide to system tray"))
+            .on_hover_text(
+                self.language
+                    .text("Floating ball · drag to move, click to restore"),
+            )
             .clicked()
-        {
-            self.hide_to_tray(ctx);
-        }
-        if button(ui, "−", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE)
-            .on_hover_text(self.language.text("Minimize to taskbar"))
-            .clicked()
-        {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-        }
-        let can_fold = self.state.pending_confirm.is_none() && !self.state.sign_in.is_visible();
-        if button(
-            ui,
-            "",
-            p.ghost_tint(),
-            Lead::Orb,
-            can_fold,
-            ButtonSpec::CLOSE,
-        )
-        .on_hover_text(
-            self.language
-                .text("Floating ball · drag to move, click to restore"),
-        )
-        .clicked()
-        {
-            self.flush_settings(ctx);
-            self.orb = true;
-            ctx.request_repaint();
+            {
+                self.flush_settings(ctx);
+                self.orb = true;
+                ctx.request_repaint();
+            }
         }
         let expanded = self.state.expanded;
         let toggle = button(
@@ -3805,12 +3835,36 @@ impl BarApp {
         }
 
         if self.state.base_opts.transport() == Transport::Chrome {
-            let left = session.rect.left();
-            session.on_hover_text(
-                self.language
-                    .text("Chromium · text only · microphone and system audio off"),
-            );
-            return left;
+            #[cfg(windows)]
+            {
+                let dictation = button(
+                    ui,
+                    "",
+                    p.ghost_tint(),
+                    Lead::Mic {
+                        on: true,
+                        level: 0.0,
+                        meter_color: p.muted,
+                    },
+                    true,
+                    ButtonSpec::CLOSE,
+                )
+                .on_hover_text(
+                    self.language
+                        .text("Windows voice typing (Win+H) · review before sending"),
+                );
+                self.dictate_clicked = dictation.clicked();
+                return dictation.rect.left();
+            }
+            #[cfg(not(windows))]
+            {
+                let left = session.rect.left();
+                session.on_hover_text(
+                    self.language
+                        .text("Chromium · text only · microphone and system audio off"),
+                );
+                return left;
+            }
         }
         let mic = mic_button(ui, &p, &self.state, self.mic_smoother.value());
         if mic.clicked()
@@ -3856,6 +3910,12 @@ impl BarApp {
                 .hint_text(RichText::new(hint).color(p.faint))
                 .margin(Margin::symmetric(12, 8)),
         );
+        #[cfg(windows)]
+        if std::mem::take(&mut self.dictate_clicked) {
+            input.request_focus();
+            self.dictate_focus = Some(input.id);
+            ui.ctx().request_repaint();
+        }
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (enter_pressed || send_clicked)
             && let Some(action) = self.state.submit_prompt()
@@ -4399,7 +4459,11 @@ impl BarApp {
                 format!(
                     "{}  /  Chromium · {}",
                     self.mode_badge(),
-                    self.language.text("Text only")
+                    self.language.text(if cfg!(windows) {
+                        "Text & dictation"
+                    } else {
+                        "Text only"
+                    })
                 )
             } else {
                 self.mode_badge().to_owned()
@@ -6775,6 +6839,8 @@ enum Lead {
     },
     Spinner,
     Stop,
+    #[cfg(windows)]
+    More,
     Orb,
     Pane(BarPane),
     Chevron {
@@ -6800,6 +6866,13 @@ struct ButtonSpec {
 }
 
 impl ButtonSpec {
+    const SESSION: Self = Self {
+        height: 26.0,
+        min_width: 60.0,
+        pad: 9.0,
+        radius: 8,
+        ..Self::ACTION
+    };
     const ACTION: Self = Self {
         font: 12.5,
         height: 30.0,
@@ -6952,6 +7025,12 @@ fn button_raw(
                     ],
                     Stroke::new(1.6, tint.text),
                 ));
+            }
+            #[cfg(windows)]
+            Lead::More => {
+                for x in [-5.0, 0.0, 5.0] {
+                    painter.circle_filled(center + Vec2::new(x, 0.0), 1.45, tint.text);
+                }
             }
             Lead::Orb => {
                 painter.circle_stroke(center, 5.5, Stroke::new(1.4, tint.text));
@@ -7330,7 +7409,7 @@ fn primary_session_button(
                 p.warning_tint(),
                 Lead::Spinner,
                 true,
-                ButtonSpec::ACTION,
+                ButtonSpec::SESSION,
             )
             .on_hover_text(language.text("Cancel ChatGPT sign-in"));
         }
@@ -7339,9 +7418,9 @@ fn primary_session_button(
                 ui,
                 language.text("Sign in"),
                 p.primary_tint(),
-                Lead::Dot { filled: false },
+                Lead::None,
                 true,
-                ButtonSpec::ACTION,
+                ButtonSpec::SESSION,
             )
             .on_hover_text(language.text("Sign in with ChatGPT to connect"));
         }
@@ -7359,7 +7438,7 @@ fn session_button(
         ConnectionState::Disconnected => (
             language.text("Connect"),
             p.primary_tint(),
-            Lead::Dot { filled: false },
+            Lead::None,
             language.text("Start a Skydive session"),
         ),
         ConnectionState::Connecting => (
@@ -7381,7 +7460,7 @@ fn session_button(
             language.text("Stop the local overlay preview"),
         ),
     };
-    button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)
+    button(ui, label, tint, lead, true, ButtonSpec::SESSION).on_hover_text(hint)
 }
 
 fn configure_visuals(ctx: &egui::Context, p: &Palette) {
@@ -7509,6 +7588,55 @@ fn move_bar(ctx: &egui::Context, frame: &eframe::Frame, anchor: &mut Option<Vec2
     ctx.request_repaint_after(Duration::from_millis(8));
 }
 
+// Invoke Windows voice typing only for an explicit local click. Never
+// submit the draft or enable the browser audio track as a side effect.
+#[cfg(windows)]
+fn voice_typing(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::*, WindowsAndMessaging::GetForegroundWindow,
+    };
+    let Ok(handle) = frame.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win) = handle.as_raw() else {
+        return false;
+    };
+    let keys = [
+        (VK_LWIN, 0),
+        (VK_H, 0),
+        (VK_H, KEYEVENTF_KEYUP),
+        (VK_LWIN, KEYEVENTF_KEYUP),
+    ]
+    .map(|(key, flags)| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    });
+    // SAFETY: the window belongs to this frame, and keys lives through both calls.
+    unsafe {
+        if GetForegroundWindow() != win.hwnd.get() as *mut _
+            || [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, VK_H]
+                .iter()
+                .any(|key| GetAsyncKeyState(*key as i32) < 0)
+        {
+            return false;
+        }
+        let size = std::mem::size_of::<INPUT>() as i32;
+        let sent = SendInput(4, keys.as_ptr(), size);
+        if sent > 0 && sent < 4 {
+            let releases = if sent == 2 { &keys[2..] } else { &keys[3..] };
+            SendInput(releases.len() as u32, releases.as_ptr(), size);
+        }
+        sent == 4
+    }
+}
+
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
@@ -7567,6 +7695,21 @@ impl eframe::App for BarApp {
         let ctx = ui.ctx().clone();
         let p = self.palette;
         self.drain_events(&ctx);
+        #[cfg(windows)]
+        if let Some(id) = self.dictate_focus.take()
+            && !(ctx.memory(|m| m.has_focus(id))
+                && ctx.input(|i| i.focused)
+                && self.state.pending_confirm.is_none()
+                && !self.orb
+                && self.state.bar_visible
+                && voice_typing(_frame))
+        {
+            self.state.status_line = self
+                .language
+                .text("Click the input and press Win+H to dictate.")
+                .to_owned();
+            self.state.status_tone = Tone::Warning;
+        }
 
         let now = Instant::now();
         self.position_tracker
@@ -7662,7 +7805,8 @@ impl eframe::App for BarApp {
                     // Keep the antialiased icon edge inside the binary Windows
                     // region. Hover and drag must not paint a second outline.
                     let face = rect.shrink(1.0);
-                    ui.painter().circle_filled(face.center(), face.width() / 2.0, Color32::WHITE);
+                    ui.painter()
+                        .circle_filled(face.center(), face.width() / 2.0, Color32::WHITE);
                     egui::Image::new(&self.mark).paint_at(ui, face);
                     if self.state.is_active() {
                         let dot = face.center() + Vec2::splat(12.0);
