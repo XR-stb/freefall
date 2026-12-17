@@ -55,9 +55,9 @@ mod x11;
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
-const BAR_WIDTH_COMPACT: f32 = 340.0;
+const BAR_WIDTH_COMPACT: f32 = 390.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
-const PANEL_RADIUS: u8 = 14;
+const PANEL_RADIUS: u8 = 16;
 const LOG_HEIGHT: f32 = 132.0;
 const CONTEXT_HEIGHT: f32 = 112.0;
 const SETTINGS_HEIGHT: f32 = 300.0;
@@ -2327,10 +2327,9 @@ impl BarState {
                 }
             },
             BarEvent::SignInSucceeded(summary) => {
-                let label = summary.display_label();
                 self.auth_status = AuthStatus::SignedIn(summary);
                 self.sign_in = SignInUiState::Idle;
-                let msg = format!("Signed in as {label}");
+                let msg = "Signed in".to_owned();
                 if !self.is_active() {
                     self.status_line = msg.clone();
                     self.status_tone = Tone::Info;
@@ -3630,7 +3629,7 @@ impl BarApp {
     }
 
     /// Close, expand/collapse, session and mic buttons, laid out right to left.
-    /// Returns the left edge of the mic button.
+    /// Returns the left edge of the control group.
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
         let p = self.palette;
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -3686,11 +3685,9 @@ impl BarApp {
         }
 
         if self.state.base_opts.transport() == Transport::Chrome {
-            return ui
-                .label("Chromium")
-                .on_hover_text("Text only · microphone, system audio and wake word off")
-                .rect
-                .left();
+            let left = session.rect.left();
+            session.on_hover_text("Chromium · text only · microphone and system audio off");
+            return left;
         }
         let mic = mic_button(ui, &p, &self.state, self.mic_smoother.value());
         if mic.clicked()
@@ -3731,9 +3728,9 @@ impl BarApp {
         let input = ui.add_sized(
             Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
             TextEdit::singleline(&mut self.state.prompt_draft)
-                .font(FontId::proportional(14.0))
+                .font(FontId::proportional(15.0))
                 .hint_text(RichText::new(hint).color(p.faint))
-                .margin(Margin::symmetric(10, 7)),
+                .margin(Margin::symmetric(12, 8)),
         );
         let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if (enter_pressed || send_clicked)
@@ -3871,7 +3868,7 @@ impl BarApp {
             let mark = ui
                 .add(
                     egui::Image::new(&self.mark)
-                        .fit_to_exact_size(Vec2::splat(22.0))
+                        .fit_to_exact_size(Vec2::splat(24.0))
                         .alt_text("Freefall")
                         .sense(Sense::drag()),
                 )
@@ -3919,13 +3916,9 @@ impl BarApp {
         });
         if self.state.pending_confirm.is_some() {
             self.confirm_banner_ui(ui);
-            if self.state.double_escape.armed_at(now)
-                && let Some(status) = self.status_text(now)
-            {
-                ui.add(egui::Label::new(status).truncate());
-            }
-        } else if let Some(status) = self.status_text(now) {
-            ui.add(egui::Label::new(status).truncate());
+        }
+        if self.state.pending_confirm.is_none() || self.state.double_escape.armed_at(now) {
+            self.status_strip(ui, now);
         }
         self.planner_controls(ui);
         if self.state.sign_in.is_visible() {
@@ -3933,43 +3926,60 @@ impl BarApp {
         }
     }
 
+    fn status_strip(&self, ui: &mut egui::Ui, now: Instant) {
+        let Some(status) = self.status_text(now) else {
+            return;
+        };
+        let p = self.palette;
+        let fill = if self.state.double_escape.armed_at(now) {
+            p.warn_bg
+        } else {
+            match self.state.status_tone {
+                Tone::Info => p.surface,
+                Tone::Warning => p.warn_bg,
+                Tone::Error => p.err_bg,
+            }
+        };
+        Frame::new()
+            .fill(fill)
+            .corner_radius(8)
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::vertical()
+                    .id_salt("bar_status")
+                    .max_height(64.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(status).wrap());
+                    });
+            });
+    }
+
     fn auth_badge_ui(&mut self, ui: &mut egui::Ui) -> Option<f32> {
         let p = self.palette;
         let (label, tint, lead, hint) = match &self.state.auth_status {
             AuthStatus::SignedIn(summary) if summary.expired => (
-                "Sign-in expired".to_owned(),
+                "Expired",
                 p.warning_tint(),
                 Lead::Dot { filled: true },
-                format!(
-                    "{} ({}) — expired, click to sign in again",
-                    summary.display_label(),
-                    summary.source_detail()
-                ),
+                "Sign in again",
             ),
-            AuthStatus::SignedIn(summary) => (
-                summary.short_label(),
-                p.ghost_tint(),
+            AuthStatus::SignedIn(_) => (
+                "Signed in",
+                p.ok_tint(),
                 Lead::Dot { filled: true },
-                format!(
-                    "{} ({}) — click for Account settings",
-                    summary.display_label(),
-                    summary.source_detail()
-                ),
+                "Account settings",
             ),
             AuthStatus::SignedOut { .. } => (
-                "Not signed in".to_owned(),
+                "Sign in",
                 p.warning_tint(),
                 Lead::Dot { filled: false },
-                "Click to sign in with ChatGPT".to_owned(),
+                "Sign in with ChatGPT",
             ),
             AuthStatus::Unknown => return None,
         };
-        let hint = if let Some(profile) = &self.state.base_opts.accounts.current {
-            format!("{} · {hint}", profile.name)
-        } else {
-            hint
-        };
-        let resp = button(ui, &label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
+        let resp = button(ui, label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
         if resp.clicked() {
             self.state.settings.tab = SettingsTab::Account;
             self.set_pane(ui.ctx(), Some(BarPane::Settings));
@@ -4236,7 +4246,12 @@ impl BarApp {
             if wordmark.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
-            let mode_resp = ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
+            let mode = if self.state.base_opts.transport() == Transport::Chrome {
+                format!("{}  /  Chromium · Text only", self.mode_badge())
+            } else {
+                self.mode_badge().to_owned()
+            };
+            let mode_resp = ui.label(RichText::new(mode).size(12.0).color(p.muted));
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
@@ -4289,7 +4304,7 @@ impl BarApp {
                     action_button(ui, &p, "Send", p.primary_tint(), can_send, ButtonSpec::SEND);
                 self.prompt_field(
                     ui,
-                    "Ask Skydive… (Enter to connect or send)",
+                    "Ask Skydive…   Enter to connect or send",
                     send.clicked(),
                 );
             });
@@ -4327,21 +4342,22 @@ impl BarApp {
                 .clicked();
             }
 
-            let mut wake_selected = self.state.wake_word;
-            let wake_btn = toggle_chip(
-                ui,
-                &p,
-                &mut wake_selected,
-                "Wake",
-                native_audio,
-                self.state.wake_word && !self.state.wake_ready,
-            )
-            .on_hover_text(&wake_hint);
-            if native_audio && wake_btn.clicked() {
-                let action = self.state.toggle_wake_word(wake_selected);
-                self.dispatch(action);
+            if native_audio {
+                let mut wake_selected = self.state.wake_word;
+                let wake_btn = toggle_chip(
+                    ui,
+                    &p,
+                    &mut wake_selected,
+                    "Wake",
+                    true,
+                    self.state.wake_word && !self.state.wake_ready,
+                )
+                .on_hover_text(&wake_hint);
+                if wake_btn.clicked() {
+                    let action = self.state.toggle_wake_word(wake_selected);
+                    self.dispatch(action);
+                }
             }
-
             let overlay_supported = self.state.base_opts.mode != Mode::Android;
             let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
             let overlay_btn = toggle_chip(
@@ -4404,8 +4420,8 @@ impl BarApp {
                 let clear = action_button(
                     ui,
                     &p,
-                    "Clear overlay",
-                    p.secondary_tint(),
+                    "Clear ink",
+                    p.ghost_tint(),
                     true,
                     ButtonSpec::CHIP,
                 );
@@ -4413,23 +4429,24 @@ impl BarApp {
                     self.dispatch(BarAction::ClearOverlay);
                 }
 
-                let test = action_button(
-                    ui,
-                    &p,
-                    "Test overlay",
-                    p.accent_tint(),
-                    self.state.overlay,
-                    ButtonSpec::CHIP,
-                );
-                if test
-                    .on_hover_text("Draw a local sample click-through ink box & label")
-                    .clicked()
-                {
-                    self.dispatch(BarAction::TestOverlay {
-                        overlay: self.state.overlay,
-                    });
+                if self.state.overlay {
+                    let test = action_button(
+                        ui,
+                        &p,
+                        "Test overlay",
+                        p.ghost_tint(),
+                        self.state.overlay,
+                        ButtonSpec::CHIP,
+                    );
+                    if test
+                        .on_hover_text("Draw a local sample click-through ink box & label")
+                        .clicked()
+                    {
+                        self.dispatch(BarAction::TestOverlay {
+                            overlay: self.state.overlay,
+                        });
+                    }
                 }
-
                 if let Some(visible) = self.state.live_overlay {
                     let (label, tint, hint) = if visible {
                         (
@@ -4480,9 +4497,7 @@ impl BarApp {
                 ui,
                 "Context",
                 context_tint,
-                Lead::Chevron {
-                    open: self.state.pane == Some(BarPane::Context),
-                },
+                Lead::Pane(BarPane::Context),
                 true,
                 ButtonSpec::GHOST,
             )
@@ -4522,34 +4537,26 @@ impl BarApp {
                     } else {
                         p.ghost_tint()
                     };
-                if button(
-                    ui,
-                    label,
-                    tint,
-                    Lead::Chevron { open },
-                    true,
-                    ButtonSpec::GHOST,
-                )
-                .on_hover_text(hint)
-                .clicked()
+                if button(ui, label, tint, Lead::Pane(pane), true, ButtonSpec::GHOST)
+                    .on_hover_text(hint)
+                    .clicked()
                 {
                     self.toggle_pane(ctx, pane);
                 }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let stop_hint = if self.state.wake_word {
+                let stop_hint = if self.state.wake_word
+                    && self.state.base_opts.transport() == Transport::Rust
+                {
                     format!("Esc Esc or “{}”", wake_cfg.primary_stop_phrase())
                 } else {
                     "Esc Esc stops".to_owned()
                 };
                 ui.label(RichText::new(stop_hint).size(11.0).color(p.faint));
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let status = self.status_text(now).unwrap_or_default();
-                    ui.add(egui::Label::new(status).truncate());
-                });
             });
         });
+        self.status_strip(ui, now);
 
         match self.state.pane {
             Some(BarPane::Context) => self.context_ui(ui, ctx),
@@ -4865,10 +4872,10 @@ impl BarApp {
         let mut refresh_audio = false;
 
         Frame::new()
-            .fill(p.log_bg)
+            .fill(p.input)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(10, 8))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
@@ -6269,16 +6276,16 @@ impl Palette {
     const LIGHT: Self = Self {
         dark: false,
         panel: Color32::from_rgb(248, 250, 253),
-        surface: Color32::from_rgb(234, 240, 248),
+        surface: Color32::from_rgb(234, 239, 247),
         input: Color32::WHITE,
-        border: Color32::from_rgb(203, 214, 229),
+        border: Color32::from_rgb(211, 220, 234),
         text: Color32::from_rgb(20, 31, 50),
-        muted: Color32::from_rgb(88, 104, 130),
-        faint: Color32::from_rgb(157, 170, 190),
-        primary: Color32::from_rgb(14, 126, 235),
+        muted: Color32::from_rgb(71, 87, 115),
+        faint: Color32::from_rgb(101, 118, 145),
+        primary: Color32::from_rgb(37, 91, 222),
         on_primary: Color32::WHITE,
-        accent: Color32::from_rgb(10, 108, 208),
-        accent_bg: Color32::from_rgb(221, 237, 255),
+        accent: Color32::from_rgb(30, 78, 190),
+        accent_bg: Color32::from_rgb(225, 235, 255),
         ok: Color32::from_rgb(20, 128, 68),
         ok_bg: Color32::from_rgb(220, 245, 230),
         amber: Color32::from_rgb(178, 92, 0),
@@ -6297,11 +6304,11 @@ impl Palette {
         border: Color32::from_rgb(52, 65, 87),
         text: Color32::from_rgb(236, 241, 249),
         muted: Color32::from_rgb(150, 164, 186),
-        faint: Color32::from_rgb(92, 105, 127),
-        primary: Color32::from_rgb(16, 138, 150),
+        faint: Color32::from_rgb(144, 160, 183),
+        primary: Color32::from_rgb(43, 95, 214),
         on_primary: Color32::WHITE,
-        accent: Color32::from_rgb(64, 220, 240),
-        accent_bg: Color32::from_rgb(16, 56, 62),
+        accent: Color32::from_rgb(145, 187, 255),
+        accent_bg: Color32::from_rgb(30, 52, 90),
         ok: Color32::from_rgb(76, 217, 132),
         ok_bg: Color32::from_rgb(18, 56, 34),
         amber: Color32::from_rgb(242, 163, 58),
@@ -6338,7 +6345,7 @@ impl Palette {
     fn accent_tint(&self) -> Tint {
         Tint {
             fill: self.accent_bg,
-            stroke: mix(self.accent_bg, self.accent, 0.45),
+            stroke: self.accent_bg,
             text: self.accent,
         }
     }
@@ -6354,7 +6361,7 @@ impl Palette {
     fn ok_tint(&self) -> Tint {
         Tint {
             fill: self.ok_bg,
-            stroke: mix(self.ok_bg, self.ok, 0.45),
+            stroke: self.ok_bg,
             text: self.ok,
         }
     }
@@ -6370,7 +6377,7 @@ impl Palette {
     fn off_tint(&self) -> Tint {
         Tint {
             fill: self.surface,
-            stroke: self.border,
+            stroke: self.surface,
             text: self.muted,
         }
     }
@@ -6436,6 +6443,7 @@ enum Lead {
     },
     Spinner,
     Stop,
+    Pane(BarPane),
     Chevron {
         open: bool,
     },
@@ -6461,15 +6469,15 @@ struct ButtonSpec {
 impl ButtonSpec {
     const ACTION: Self = Self {
         font: 12.5,
-        height: 26.0,
-        min_width: 94.0,
+        height: 30.0,
+        min_width: 90.0,
         pad: 12.0,
-        radius: 13,
+        radius: 9,
     };
     const SEND: Self = Self {
         font: 13.0,
-        height: 32.0,
-        min_width: 68.0,
+        height: 36.0,
+        min_width: 72.0,
         pad: 14.0,
         radius: 8,
     };
@@ -6477,12 +6485,12 @@ impl ButtonSpec {
         font: 12.0,
         height: 24.0,
         min_width: 0.0,
-        pad: 10.0,
-        radius: 12,
+        pad: 9.0,
+        radius: 7,
     };
     const GHOST: Self = Self {
         font: 12.0,
-        height: 22.0,
+        height: 25.0,
         min_width: 0.0,
         pad: 6.0,
         radius: 6,
@@ -6542,7 +6550,7 @@ fn button_raw(
         .x;
     let icon_width = match lead {
         Lead::None => 0.0,
-        Lead::Eye { .. } => 13.0,
+        Lead::Pane(_) | Lead::Eye { .. } => 13.0,
         _ => LEAD_SIZE,
     };
     let lead_width = match lead {
@@ -6602,21 +6610,50 @@ fn button_raw(
                 );
             }
             Lead::Chevron { open } => {
-                let r = LEAD_SIZE / 2.0;
-                let points = if open {
+                let dy = if open { -2.0 } else { 2.0 };
+                painter.add(egui::Shape::line(
                     vec![
-                        center + Vec2::new(-r, -r * 0.6),
-                        center + Vec2::new(r, -r * 0.6),
-                        center + Vec2::new(0.0, r * 0.8),
-                    ]
-                } else {
-                    vec![
-                        center + Vec2::new(-r * 0.6, -r),
-                        center + Vec2::new(r * 0.8, 0.0),
-                        center + Vec2::new(-r * 0.6, r),
-                    ]
-                };
-                painter.add(egui::Shape::convex_polygon(points, tint.text, Stroke::NONE));
+                        center + Vec2::new(-4.0, -dy),
+                        center + Vec2::new(0.0, dy),
+                        center + Vec2::new(4.0, -dy),
+                    ],
+                    Stroke::new(1.6, tint.text),
+                ));
+            }
+            Lead::Pane(pane) => {
+                let stroke = Stroke::new(1.35, tint.text);
+                let at = |x, y| center + Vec2::new(x, y);
+                match pane {
+                    BarPane::Context => {
+                        painter.rect_stroke(
+                            egui::Rect::from_min_max(at(-5.5, -5.0), at(5.5, 5.0)),
+                            2,
+                            stroke,
+                            StrokeKind::Middle,
+                        );
+                        painter.line_segment([at(-2.0, -5.0), at(-2.0, 5.0)], stroke);
+                    }
+                    BarPane::Planner => {
+                        for y in [-4.0, 0.0, 4.0] {
+                            painter.circle_filled(at(-4.5, y), 1.0, tint.text);
+                            painter.line_segment([at(-1.5, y), at(5.5, y)], stroke);
+                        }
+                    }
+                    BarPane::Log => {
+                        painter.add(egui::Shape::line(
+                            vec![at(-5.5, -4.0), at(-1.5, 0.0), at(-5.5, 4.0)],
+                            stroke,
+                        ));
+                        painter.line_segment([at(0.0, 4.0), at(5.5, 4.0)], stroke);
+                    }
+                    BarPane::Settings => {
+                        for (x, y) in [(2.0, -3.0), (-2.0, 3.0)] {
+                            painter.line_segment([at(-6.0, y), at(x - 2.0, y)], stroke);
+                            painter.line_segment([at(x + 2.0, y), at(6.0, y)], stroke);
+                            painter.circle_stroke(at(x, y), 1.8, stroke);
+                        }
+                    }
+                }
             }
             Lead::Mic {
                 on,
@@ -7026,6 +7063,8 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
         widget.fg_stroke = Stroke::new(1.0, p.text);
         widget.corner_radius = CornerRadius::same(8);
     }
+    visuals.widgets.hovered.weak_bg_fill = p.accent_bg;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.5, p.primary);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, mix(p.border, p.accent, 0.5));
     visuals.selection.bg_fill = mix(p.input, p.primary, 0.3);
     visuals.selection.stroke = Stroke::new(1.5, p.primary);
@@ -9918,7 +9957,8 @@ mod tests {
         assert_eq!(state.sign_in, SignInUiState::Idle);
         assert!(!state.needs_sign_in());
         assert_eq!(state.auth_status, AuthStatus::SignedIn(summary));
-        assert!(state.status_line.contains("ChatGPT Pro · dev@example.com"));
+        assert_eq!(state.status_line, "Signed in");
+        assert_eq!(state.logs.back().unwrap().text, "Signed in");
 
         // Now submitting the preserved prompt connects normally.
         assert!(matches!(
