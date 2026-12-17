@@ -702,10 +702,11 @@ mod windows_impl {
             return;
         }
 
-        let vis_label = to_wide(visibility_label(state.bar_visible));
-        let sess_label = to_wide(session_label(state.connection));
-        let wake_lbl = to_wide(wake_label(state.wake_word, state.wake_ready));
-        let quit_label = to_wide("Quit Freefall");
+        let lang = crate::bar::locale::Language::load();
+        let vis_label = to_wide(lang.text(visibility_label(state.bar_visible)));
+        let sess_label = to_wide(lang.text(session_label(state.connection)));
+        let wake_lbl = to_wide(lang.text(wake_label(state.wake_word, state.wake_ready)));
+        let quit_label = to_wide(lang.text("Quit Freefall"));
         let wake_flags = MF_STRING
             | if state.wake_word {
                 MF_CHECKED
