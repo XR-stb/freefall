@@ -48,6 +48,8 @@ use crate::{
 };
 
 mod accounts;
+mod locale;
+use locale::Language;
 mod planner;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -104,6 +106,8 @@ pub struct BarPosition {
 #[serde(default)]
 pub struct BarWindowState {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<BarPosition>,
 }
 
@@ -114,7 +118,10 @@ impl BarWindowState {
         if let Some(pos) = parsed.position
             && (!pos.x.is_finite() || !pos.y.is_finite())
         {
-            return Some(Self { position: None });
+            return Some(Self {
+                position: None,
+                ..parsed
+            });
         }
         Some(parsed)
     }
@@ -373,6 +380,7 @@ impl PositionTracker {
         if let Some(path) = &self.path {
             let state = BarWindowState {
                 position: Some(pos),
+                ..BarWindowState::load_from_path(path).unwrap_or_default()
             };
             if let Err(err) = state.save_to_path(path) {
                 eprintln!("[BAR] Could not save window position: {err:#}");
@@ -3412,6 +3420,8 @@ fn should_emit_bar_input(
 }
 
 struct BarApp {
+    language: Language,
+    language_error: bool,
     state: BarState,
     palette: Palette,
     wordmark_light: egui::TextureHandle,
@@ -3475,6 +3485,8 @@ impl BarApp {
             actions,
             events,
             repaint,
+            language: Language::load(state_path.as_deref()),
+            language_error: false,
             position_tracker: PositionTracker::new(state_path, initial_position),
             tray,
             last_tray_state: Some(initial_tray),
@@ -3588,7 +3600,7 @@ impl BarApp {
         let p = self.palette;
         if self.state.double_escape.armed_at(now) {
             return Some(
-                RichText::new("Press Esc again for emergency stop!")
+                RichText::new(self.language.text("bar.press_esc_again_for_emergency_stop"))
                     .size(12.0)
                     .color(p.amber),
             );
@@ -3618,9 +3630,9 @@ impl BarApp {
         let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
         if close
             .on_hover_text(if hide_on_close {
-                "Hide to system tray"
+                self.language.text("bar.hide_to_system_tray")
             } else {
-                "Close control bar"
+                self.language.text("bar.close_control_bar")
             })
             .clicked()
         {
@@ -3641,9 +3653,9 @@ impl BarApp {
             ButtonSpec::CLOSE,
         )
         .on_hover_text(if expanded {
-            "Hide controls"
+            self.language.text("bar.hide_controls")
         } else {
-            "Show controls and log"
+            self.language.text("bar.show_controls_and_log")
         });
         if toggle.clicked() {
             if expanded {
@@ -3653,7 +3665,7 @@ impl BarApp {
             ctx.request_repaint();
         }
 
-        let session = primary_session_button(ui, &p, &self.state);
+        let session = primary_session_button(ui, &p, &self.state, self.language);
         // A double-click on Stop must not start a new session.
         let repeated_start = self.state.connection == ConnectionState::Disconnected
             && (session.double_clicked() || session.triple_clicked());
@@ -3686,16 +3698,16 @@ impl BarApp {
             .as_ref()
             .is_some_and(|s| s.awaiting_reply)
         {
-            "Answer the planner…"
+            self.language.text("bar.answer_the_planner")
         } else if self
             .state
             .live_planner
             .unwrap_or_else(|| self.state.base_opts.planner_enabled())
         {
             if self.state.expanded {
-                "Goal or correction for the planner… (uses additional Codex quota)"
+                self.language.text("planner.goal_placeholder")
             } else {
-                "Tell the planner…"
+                self.language.text("bar.tell_the_planner")
             }
         } else {
             hint
@@ -3778,14 +3790,14 @@ impl BarApp {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("CONFIRMATION REQUIRED")
+                        RichText::new(self.language.text("bar.confirmation_required"))
                             .size(10.5)
                             .strong()
                             .color(p.amber),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new("Y Allow · N Deny · Esc×2 Stop")
+                            RichText::new(self.language.text("bar.y_allow_n_deny_esc_2"))
                                 .size(10.5)
                                 .color(p.muted),
                         );
@@ -3805,24 +3817,24 @@ impl BarApp {
                         let allow = action_button(
                             ui,
                             &p,
-                            "Allow",
+                            self.language.text("bar.allow"),
                             p.primary_tint(),
                             true,
                             ButtonSpec::ACTION,
                         )
-                        .on_hover_text("Allow this action (Y or Alt+A)");
+                        .on_hover_text(self.language.text("bar.allow_this_action_y_or_alt"));
                         if allow.clicked() {
                             decision = Some(true);
                         }
                         let deny = action_button(
                             ui,
                             &p,
-                            "Deny",
+                            self.language.text("bar.deny"),
                             p.danger_tint(),
                             true,
                             ButtonSpec::ACTION,
                         )
-                        .on_hover_text("Deny this action (N or Alt+D)");
+                        .on_hover_text(self.language.text("bar.deny_this_action_n_or_alt"));
                         if deny.clicked() {
                             decision = Some(false);
                         }
@@ -3847,7 +3859,7 @@ impl BarApp {
                         .alt_text("Freefall")
                         .sense(Sense::drag()),
                 )
-                .on_hover_text("Drag to move");
+                .on_hover_text(self.language.text("bar.drag_to_move"));
             if mark.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
@@ -3882,7 +3894,7 @@ impl BarApp {
                     }
                 }
                 ui.spacing_mut().item_spacing.x = 8.0;
-                let input = self.prompt_field(ui, "Ask Skydive…", false);
+                let input = self.prompt_field(ui, self.language.text("bar.ask_skydive"), false);
                 // egui keeps widget focus after the window loses it.
                 let window_focused = ui.input(|i| i.focused);
                 self.prompt_open =
@@ -3929,7 +3941,7 @@ impl BarApp {
                 ),
             ),
             AuthStatus::SignedOut { .. } => (
-                "Not signed in".to_owned(),
+                self.language.text("bar.not_signed_in").to_owned(),
                 p.warning_tint(),
                 Lead::Dot { filled: false },
                 "Click to sign in with ChatGPT".to_owned(),
@@ -3982,14 +3994,14 @@ impl BarApp {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                RichText::new("Starting ChatGPT sign-in…")
+                                RichText::new(self.language.text("bar.starting_chatgpt_sign_in"))
                                     .size(12.0)
                                     .color(p.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if button(
                                     ui,
-                                    "Cancel",
+                                    self.language.text("session.cancel"),
                                     p.ghost_tint(),
                                     Lead::None,
                                     true,
@@ -4015,7 +4027,7 @@ impl BarApp {
                             if action_button(
                                 ui,
                                 &p,
-                                "Open browser",
+                                self.language.text("bar.open_browser"),
                                 p.primary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -4027,9 +4039,9 @@ impl BarApp {
                                 self.state.status_tone = Tone::Warning;
                             }
                             let copy_label = if self.is_copied("auth_url", now) {
-                                "Copied!"
+                                self.language.text("bar.copy_success")
                             } else {
-                                "Copy link"
+                                self.language.text("bar.copy_link")
                             };
                             if action_button(
                                 ui,
@@ -4046,7 +4058,7 @@ impl BarApp {
                             if action_button(
                                 ui,
                                 &p,
-                                "Use code",
+                                self.language.text("bar.use_code"),
                                 p.secondary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -4059,7 +4071,7 @@ impl BarApp {
                             }
                             if button(
                                 ui,
-                                "Cancel",
+                                self.language.text("session.cancel"),
                                 p.ghost_tint(),
                                 Lead::None,
                                 true,
@@ -4077,7 +4089,11 @@ impl BarApp {
                         verification_url,
                     } => {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("Enter code").size(12.0).color(p.muted));
+                            ui.label(
+                                RichText::new(self.language.text("bar.enter_code"))
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
                             ui.label(
                                 RichText::new(&user_code)
                                     .size(14.0)
@@ -4093,9 +4109,9 @@ impl BarApp {
                         });
                         ui.horizontal_wrapped(|ui| {
                             let copy_label = if self.is_copied("device_code", now) {
-                                "Copied!"
+                                self.language.text("bar.copy_success")
                             } else {
-                                "Copy code"
+                                self.language.text("bar.copy_code")
                             };
                             if action_button(
                                 ui,
@@ -4112,7 +4128,7 @@ impl BarApp {
                             if action_button(
                                 ui,
                                 &p,
-                                "Open browser",
+                                self.language.text("bar.open_browser"),
                                 p.secondary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -4125,7 +4141,7 @@ impl BarApp {
                             }
                             if button(
                                 ui,
-                                "Cancel",
+                                self.language.text("session.cancel"),
                                 p.ghost_tint(),
                                 Lead::None,
                                 true,
@@ -4142,7 +4158,7 @@ impl BarApp {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
-                                RichText::new("Completing ChatGPT sign-in…")
+                                RichText::new(self.language.text("bar.completing_chatgpt_sign_in"))
                                     .size(12.0)
                                     .color(p.text),
                             );
@@ -4154,7 +4170,7 @@ impl BarApp {
                             if action_button(
                                 ui,
                                 &p,
-                                "Try again",
+                                self.language.text("bar.try_again"),
                                 p.primary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -4167,7 +4183,7 @@ impl BarApp {
                             if action_button(
                                 ui,
                                 &p,
-                                "Use code",
+                                self.language.text("bar.use_code"),
                                 p.secondary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -4179,7 +4195,7 @@ impl BarApp {
                             }
                             if button(
                                 ui,
-                                "Dismiss",
+                                self.language.text("bar.dismiss"),
                                 p.ghost_tint(),
                                 Lead::None,
                                 true,
@@ -4212,9 +4228,9 @@ impl BarApp {
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let (label, tint) = if self.state.session_context_dirty() {
-                    ("Context modified", p.warning_tint())
+                    (self.language.text("bar.context_modified"), p.warning_tint())
                 } else {
-                    ("Context active", p.accent_tint())
+                    (self.language.text("bar.context_active"), p.accent_tint())
                 };
                 let badge = button(
                     ui,
@@ -4257,11 +4273,17 @@ impl BarApp {
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let can_send = !self.state.prompt_draft.trim().is_empty();
-                let send =
-                    action_button(ui, &p, "Send", p.primary_tint(), can_send, ButtonSpec::SEND);
+                let send = action_button(
+                    ui,
+                    &p,
+                    self.language.text("bar.send"),
+                    p.primary_tint(),
+                    can_send,
+                    ButtonSpec::SEND,
+                );
                 self.prompt_field(
                     ui,
-                    "Ask Skydive… (Enter to connect or send)",
+                    self.language.text("bar.ask_skydive_enter_to_connect_or"),
                     send.clicked(),
                 );
             });
@@ -4290,7 +4312,7 @@ impl BarApp {
                     ui,
                     &p,
                     &mut self.state.system_audio,
-                    "System audio",
+                    self.language.text("bar.system_audio"),
                     !session_running && self.state.base_opts.audio_input.is_none(),
                     false,
                 )
@@ -4303,7 +4325,7 @@ impl BarApp {
                 ui,
                 &p,
                 &mut wake_selected,
-                "Wake",
+                self.language.text("bar.wake"),
                 true,
                 self.state.wake_word && !self.state.wake_ready,
             )
@@ -4319,14 +4341,14 @@ impl BarApp {
                 ui,
                 &p,
                 &mut self.state.overlay,
-                if actions { "Overlay + @ff" } else { "Overlay" },
+                if actions { self.language.text("bar.overlay_ff") } else { self.language.text("bar.overlay") },
                 !session_running && overlay_supported,
                 false,
             )
             .on_hover_text(if actions {
                 "Click-through desktop ink overlay and configured @ff actions"
             } else {
-                "Click-through desktop ink overlay"
+                self.language.text("bar.click_through_desktop_ink_overlay")
             });
             prefs_changed |= overlay_btn.clicked();
 
@@ -4387,13 +4409,13 @@ impl BarApp {
                 let test = action_button(
                     ui,
                     &p,
-                    "Test overlay",
+                    self.language.text("bar.test_overlay"),
                     p.accent_tint(),
                     self.state.overlay,
                     ButtonSpec::CHIP,
                 );
                 if test
-                    .on_hover_text("Draw a local sample click-through ink box & label")
+                    .on_hover_text(self.language.text("overlay.test_hint"))
                     .clicked()
                 {
                     self.dispatch(BarAction::TestOverlay {
@@ -4404,12 +4426,12 @@ impl BarApp {
                 if let Some(visible) = self.state.live_overlay {
                     let (label, tint, hint) = if visible {
                         (
-                            "Hide ink",
+                            self.language.text("bar.hide_ink"),
                             p.secondary_tint(),
-                            "Hide overlay ink without erasing drawings",
+                            self.language.text("overlay.hide_hint"),
                         )
                     } else {
-                        ("Show ink", p.warning_tint(), "Show hidden overlay ink")
+                        (self.language.text("bar.show_ink"), p.warning_tint(), self.language.text("bar.show_hidden_overlay_ink"))
                     };
                     let vis_btn = button(
                         ui,
@@ -4449,7 +4471,7 @@ impl BarApp {
             };
             let context_btn = button(
                 ui,
-                "Context",
+                self.language.text("bar.context"),
                 context_tint,
                 Lead::Chevron {
                     open: self.state.pane == Some(BarPane::Context),
@@ -4457,9 +4479,7 @@ impl BarApp {
                 true,
                 ButtonSpec::GHOST,
             )
-            .on_hover_text(
-                "Add temporary, session-scoped notes and guardrails (not saved to config.toml)",
-            );
+            .on_hover_text(self.language.text("context.help"));
             if has_ctx || ctx_dirty {
                 let dot_color = if ctx_dirty { p.amber } else { p.accent };
                 ui.painter().circle_filled(
@@ -4472,18 +4492,26 @@ impl BarApp {
                 self.toggle_pane(ctx, BarPane::Context);
             }
 
-            let log_label = format!("Log ({})", self.state.logs.len());
+            let log_label = format!(
+                "{} ({})",
+                self.language.text("bar.log"),
+                self.state.logs.len()
+            );
             for (pane, label, hint) in [
                 (
                     BarPane::Planner,
-                    "Planner",
-                    "Direct Skydive, read reports and adjust reviews",
+                    self.language.text("bar.planner"),
+                    self.language.text("planner.help"),
                 ),
-                (BarPane::Log, log_label.as_str(), "Open the session log"),
+                (
+                    BarPane::Log,
+                    log_label.as_str(),
+                    self.language.text("bar.open_the_session_log"),
+                ),
                 (
                     BarPane::Settings,
-                    "Settings",
-                    "Edit defaults saved to config.toml",
+                    self.language.text("bar.settings"),
+                    self.language.text("bar.edit_defaults_saved_to_config_toml"),
                 ),
             ] {
                 let open = self.state.pane == Some(pane);
@@ -4512,7 +4540,7 @@ impl BarApp {
                 let stop_hint = if self.state.wake_word {
                     format!("Esc Esc or “{}”", wake_cfg.primary_stop_phrase())
                 } else {
-                    "Esc Esc stops".to_owned()
+                    self.language.text("bar.esc_esc_stops").to_owned()
                 };
                 ui.label(RichText::new(stop_hint).size(11.0).color(p.faint));
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -4548,25 +4576,25 @@ impl BarApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Session context")
+                        RichText::new(self.language.text("bar.session_context"))
                             .size(12.0)
                             .strong()
                             .color(p.text),
                     );
                     ui.label(
-                        RichText::new("Transient — not saved to config.toml")
+                        RichText::new(self.language.text("bar.transient_not_saved_to_config_toml"))
                             .size(11.0)
                             .color(p.muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (state_text, state_color) = if self.state.session_context_dirty() {
-                            ("Unapplied edits", p.amber)
+                            (self.language.text("bar.unapplied_edits"), p.amber)
                         } else if self.state.is_active() && self.state.has_session_context() {
-                            ("Active in session", p.accent)
+                            (self.language.text("bar.active_in_session"), p.accent)
                         } else if self.state.has_session_context() {
-                            ("Ready for next connect", p.accent)
+                            (self.language.text("bar.ready_for_next_connect"), p.accent)
                         } else {
-                            ("Empty", p.faint)
+                            (self.language.text("bar.empty"), p.faint)
                         };
                         ui.label(RichText::new(state_text).size(11.0).color(state_color));
                     });
@@ -4613,7 +4641,7 @@ impl BarApp {
                         ui,
                         &p,
                         &mut self.state.clear_context_on_disconnect,
-                        "Clear on disconnect",
+                        self.language.text("bar.clear_on_disconnect"),
                         true,
                         false,
                     )
@@ -4627,7 +4655,7 @@ impl BarApp {
                     let clear_btn = action_button(
                         ui,
                         &p,
-                        "Clear",
+                        self.language.text("bar.clear"),
                         p.secondary_tint(),
                         !self.state.session_context.is_empty(),
                         ButtonSpec::CHIP,
@@ -4642,7 +4670,7 @@ impl BarApp {
                             let inject_btn = action_button(
                                 ui,
                                 &p,
-                                "Inject update",
+                                self.language.text("bar.inject_update"),
                                 p.primary_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -4658,7 +4686,7 @@ impl BarApp {
                         let promote_btn = action_button(
                             ui,
                             &p,
-                            "Save to defaults",
+                            self.language.text("bar.save_to_defaults"),
                             p.accent_tint(),
                             self.state.has_session_context(),
                             ButtonSpec::CHIP,
@@ -4709,7 +4737,11 @@ impl BarApp {
 
                 // Log drawer header bar
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Session log").size(11.5).color(p.muted));
+                    ui.label(
+                        RichText::new(self.language.text("bar.session_log"))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let clear_tint = if has_logs {
@@ -4719,7 +4751,7 @@ impl BarApp {
                         };
                         if button(
                             ui,
-                            "Clear log",
+                            self.language.text("bar.clear_log"),
                             clear_tint,
                             Lead::None,
                             has_logs,
@@ -4731,7 +4763,11 @@ impl BarApp {
                             clear_all = true;
                         }
                         let copied_all = copy_feedback == Some(LogCopyFeedback::All);
-                        let copy_all_label = if copied_all { "Copied all" } else { "Copy all" };
+                        let copy_all_label = if copied_all {
+                            self.language.text("bar.copied_all")
+                        } else {
+                            self.language.text("bar.copy_all")
+                        };
                         let copy_all_tint = if copied_all {
                             p.ok_tint()
                         } else if has_logs {
@@ -4768,9 +4804,11 @@ impl BarApp {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         if self.state.logs.is_empty() {
                             ui.label(
-                                RichText::new("No Skydive replies or events yet.")
-                                    .size(12.0)
-                                    .color(p.muted),
+                                RichText::new(
+                                    self.language.text("bar.no_skydive_replies_or_events_yet"),
+                                )
+                                .size(12.0)
+                                .color(p.muted),
                             );
                         }
                         for (idx, entry) in self.state.logs.iter().enumerate() {
@@ -4783,7 +4821,11 @@ impl BarApp {
                             };
                             let is_copied = copy_feedback == Some(LogCopyFeedback::Entry(idx));
                             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                let btn_label = if is_copied { "Copied" } else { "Copy" };
+                                let btn_label = if is_copied {
+                                    self.language.text("bar.copied")
+                                } else {
+                                    self.language.text("bar.copy")
+                                };
                                 let btn_tint = if is_copied {
                                     p.ok_tint()
                                 } else {
@@ -4845,15 +4887,22 @@ impl BarApp {
 
                 // Tab bar + Reload + Save status
                 ui.horizontal(|ui| {
-                    let actions_label = format!("Actions ({})", self.state.settings.actions.len());
+                    let actions_label = format!(
+                        "{} ({})",
+                        self.language.text("bar.actions"),
+                        self.state.settings.actions.len()
+                    );
                     let tabs = [
-                        (SettingsTab::General, "General"),
-                        (SettingsTab::Account, "Account"),
-                        (SettingsTab::Audio, "Audio"),
-                        (SettingsTab::Wake, "Wake"),
+                        (SettingsTab::General, self.language.text("bar.general")),
+                        (SettingsTab::Account, self.language.text("bar.account")),
+                        (SettingsTab::Audio, self.language.text("bar.audio")),
+                        (SettingsTab::Wake, self.language.text("bar.wake")),
                         (SettingsTab::Actions, actions_label.as_str()),
-                        (SettingsTab::Planner, "Planner"),
-                        (SettingsTab::Diagnostics, "Diagnostics"),
+                        (SettingsTab::Planner, self.language.text("bar.planner")),
+                        (
+                            SettingsTab::Diagnostics,
+                            self.language.text("bar.diagnostics"),
+                        ),
                     ];
                     for (tab, label) in tabs {
                         let active = self.state.settings.tab == tab;
@@ -4870,7 +4919,11 @@ impl BarApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.state.settings.tab == SettingsTab::Diagnostics {
                             if self.state.diagnostics.running {
-                                ui.label(RichText::new("Checking…").size(11.0).color(p.amber));
+                                ui.label(
+                                    RichText::new(self.language.text("bar.checking"))
+                                        .size(11.0)
+                                        .color(p.amber),
+                                );
                             } else if let Some(report) = &self.state.diagnostics.report {
                                 let counts = report.counts();
                                 let (summary, color) = if counts.error > 0 {
@@ -4892,29 +4945,33 @@ impl BarApp {
                                         p.amber,
                                     )
                                 } else {
-                                    ("All checks OK".into(), p.ok)
+                                    (self.language.text("bar.all_checks_ok").into(), p.ok)
                                 };
                                 ui.label(RichText::new(summary).size(11.0).color(color));
                             }
                         } else {
                             let reload = button(
                                 ui,
-                                "Reload",
+                                self.language.text("bar.reload"),
                                 p.ghost_tint(),
                                 Lead::None,
                                 true,
                                 ButtonSpec::GHOST,
                             )
-                            .on_hover_text("Reload settings from disk");
+                            .on_hover_text(self.language.text("bar.reload_settings_from_disk"));
                             if reload.clicked() {
                                 trigger_reload = true;
                             }
 
                             let (status_text, status_color) = match &self.state.settings.status {
-                                SaveStatus::Clean => ("Auto-save on", p.faint),
-                                SaveStatus::Pending => ("Saving…", p.amber),
-                                SaveStatus::Saved => ("Saved", p.accent),
-                                SaveStatus::Error(_) => ("Not saved", p.red_text),
+                                SaveStatus::Clean => {
+                                    (self.language.text("bar.auto_save_on"), p.faint)
+                                }
+                                SaveStatus::Pending => (self.language.text("bar.saving"), p.amber),
+                                SaveStatus::Saved => (self.language.text("bar.saved"), p.accent),
+                                SaveStatus::Error(_) => {
+                                    (self.language.text("bar.not_saved"), p.red_text)
+                                }
                             };
                             ui.label(RichText::new(status_text).size(11.0).color(status_color));
                         }
@@ -5043,15 +5100,49 @@ impl BarApp {
         mark_debounced: &mut bool,
         trigger_refresh_monitors: &mut bool,
     ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.language.text("settings.language"));
+            let mut selected = self.language;
+            egui::ComboBox::from_id_salt("bar_language")
+                .selected_text(selected.label())
+                .show_ui(ui, |ui| {
+                    for &(language, name) in Language::ALL {
+                        ui.selectable_value(&mut selected, language, name);
+                    }
+                });
+            if selected != self.language {
+                self.language = selected;
+                self.language_error = !self
+                    .position_tracker
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| selected.save(path).is_ok());
+                ui.ctx().request_repaint();
+            }
+            if self.language_error {
+                ui.colored_label(p.red_text, self.language.text("bar.not_saved"));
+            }
+        });
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
         let windows_monitors = self.state.windows_monitors.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Bar").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.bar"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             if let Some(on_top) = &mut self.keep_on_top
-                && toggle_chip(ui, p, on_top, "Keep on top", true, false)
-                    .on_hover_text("Keep the bar above other windows until you quit")
-                    .clicked()
+                && toggle_chip(
+                    ui,
+                    p,
+                    on_top,
+                    self.language.text("bar.keep_on_top"),
+                    true,
+                    false,
+                )
+                .on_hover_text("Keep the bar above other windows until you quit")
+                .clicked()
             {
                 let level = if *on_top {
                     egui::WindowLevel::AlwaysOnTop
@@ -5074,7 +5165,7 @@ impl BarApp {
             };
             if button(
                 ui,
-                "Save bar defaults",
+                self.language.text("bar.save_bar_defaults"),
                 save_tint,
                 Lead::None,
                 can_save,
@@ -5091,8 +5182,15 @@ impl BarApp {
 
         // Theme + Reasoning effort
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Theme").size(12.0).color(p.muted));
-            for (theme, label) in [(BarTheme::Light, "Light"), (BarTheme::Dark, "Dark")] {
+            ui.label(
+                RichText::new(self.language.text("bar.theme"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            for (theme, label) in [
+                (BarTheme::Light, self.language.text("bar.light")),
+                (BarTheme::Dark, self.language.text("bar.dark")),
+            ] {
                 let tint = if s.bar_theme == theme {
                     p.accent_tint()
                 } else {
@@ -5107,7 +5205,11 @@ impl BarApp {
             }
 
             ui.add_space(10.0);
-            ui.label(RichText::new("Reasoning").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.reasoning"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             for &effort in REASONING_EFFORTS {
                 let tint = if s.reasoning_effort == effort {
                     p.accent_tint()
@@ -5125,7 +5227,11 @@ impl BarApp {
 
         // FPS + Timeout
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Capture FPS").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.capture_fps"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             let fps_resp = ui.add(
                 egui::Slider::new(&mut s.fps, 1.0..=30.0)
                     .step_by(0.5)
@@ -5139,13 +5245,19 @@ impl BarApp {
             }
 
             ui.add_space(10.0);
-            ui.label(RichText::new("Timeout (s)").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.timeout_s"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             let timeout_resp = ui
                 .add_sized(
                     Vec2::new(86.0, 24.0),
                     TextEdit::singleline(&mut s.timeout_text)
                         .font(FontId::proportional(12.5))
-                        .hint_text(RichText::new("Unlimited").color(p.faint)),
+                        .hint_text(
+                            RichText::new(self.language.text("bar.unlimited")).color(p.faint),
+                        ),
                 )
                 .on_hover_text("Optional session limit in seconds; leave blank for unlimited");
             if timeout_resp.changed() {
@@ -5158,20 +5270,20 @@ impl BarApp {
 
         // Defaults row
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Defaults").size(12.0).color(p.muted));
-            if toggle_chip(ui, p, &mut s.auto_connect, "Auto-connect", true, false)
+            ui.label(RichText::new(self.language.text("bar.defaults")).size(12.0).color(p.muted));
+            if toggle_chip(ui, p, &mut s.auto_connect, self.language.text("bar.auto_connect"), true, false)
                 .on_hover_text("Connect immediately when the control bar opens")
                 .clicked()
             {
                 *save_immediate = true;
             }
-            if toggle_chip(ui, p, &mut s.overlay, "Overlay", true, false)
+            if toggle_chip(ui, p, &mut s.overlay, self.language.text("bar.overlay"), true, false)
                 .on_hover_text("Enable click-through desktop ink overlay by default")
                 .clicked()
             {
                 *save_immediate = true;
             }
-            if toggle_chip(ui, p, &mut s.close_to_tray, "Close to tray", true, false)
+            if toggle_chip(ui, p, &mut s.close_to_tray, self.language.text("bar.close_to_tray"), true, false)
                 .on_hover_text(
                     "Hide the bar to the system tray instead of quitting when closing (useful with wake-word listening)",
                 )
@@ -5198,11 +5310,16 @@ impl BarApp {
         if typewriter_supported {
             ui.horizontal_wrapped(|ui| {
                 let mut enabled = s.typewriter.unwrap_or(false);
-                if toggle_chip(ui, p, &mut enabled, "Typewriter animation", true, false)
-                    .on_hover_text(
-                        "Reveal reply text progressively on Wayland layer-shell overlays",
-                    )
-                    .clicked()
+                if toggle_chip(
+                    ui,
+                    p,
+                    &mut enabled,
+                    self.language.text("bar.typewriter_animation"),
+                    true,
+                    false,
+                )
+                .on_hover_text("Reveal reply text progressively on Wayland layer-shell overlays")
+                .clicked()
                 {
                     s.typewriter = Some(enabled);
                     *save_immediate = true;
@@ -5305,7 +5422,11 @@ impl BarApp {
 
         if cfg!(windows) || is_windows_mode {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Windows monitors").size(12.0).color(p.muted));
+                ui.label(
+                    RichText::new(self.language.text("bar.windows_monitors"))
+                        .size(12.0)
+                        .color(p.muted),
+                );
                 let primary_active = s.monitors.is_primary_or_focused();
                 let primary_tint = if primary_active {
                     p.accent_tint()
@@ -5382,7 +5503,7 @@ impl BarApp {
 
                 if button(
                     ui,
-                    "Refresh",
+                    self.language.text("bar.refresh"),
                     p.ghost_tint(),
                     Lead::None,
                     true,
@@ -5400,7 +5521,7 @@ impl BarApp {
 
         // Default session context
         ui.label(
-            RichText::new("Default session context")
+            RichText::new(self.language.text("bar.default_session_context"))
                 .size(12.0)
                 .color(p.muted),
         );
@@ -5410,7 +5531,8 @@ impl BarApp {
                 .desired_rows(3)
                 .desired_width(f32::INFINITY)
                 .hint_text(
-                    RichText::new("Extra instructions sent with every session…").color(p.faint),
+                    RichText::new(self.language.text("context.defaults_placeholder"))
+                        .color(p.faint),
                 ),
         );
         if ctx_resp.changed() {
@@ -5478,7 +5600,7 @@ impl BarApp {
                     }
                     AuthStatus::SignedOut { reason } => {
                         ui.label(
-                            RichText::new("Not signed in")
+                            RichText::new(self.language.text("bar.not_signed_in"))
                                 .size(13.0)
                                 .strong()
                                 .color(p.amber),
@@ -5496,7 +5618,7 @@ impl BarApp {
                     }
                     AuthStatus::Unknown => {
                         ui.label(
-                            RichText::new("Checking saved credentials…")
+                            RichText::new(self.language.text("bar.checking_saved_credentials"))
                                 .size(12.0)
                                 .color(p.muted),
                         );
@@ -5510,7 +5632,7 @@ impl BarApp {
                     if action_button(
                         ui,
                         p,
-                        "Sign in with Browser",
+                        self.language.text("bar.sign_in_with_browser"),
                         p.primary_tint(),
                         true,
                         ButtonSpec::CHIP,
@@ -5523,7 +5645,7 @@ impl BarApp {
                     if action_button(
                         ui,
                         p,
-                        "Use Device Code",
+                        self.language.text("bar.use_device_code"),
                         p.secondary_tint(),
                         true,
                         ButtonSpec::CHIP,
@@ -5535,7 +5657,7 @@ impl BarApp {
                     }
                     if button(
                         ui,
-                        "Recheck",
+                        self.language.text("bar.recheck"),
                         p.ghost_tint(),
                         Lead::None,
                         true,
@@ -5549,7 +5671,7 @@ impl BarApp {
                 AuthStatus::SignedIn(summary) => {
                     if summary.source != AuthSource::Env {
                         let primary_label = if summary.can_sign_out {
-                            "Sign in again"
+                            self.language.text("bar.sign_in_again")
                         } else {
                             "Sign in with Freefall"
                         };
@@ -5567,7 +5689,7 @@ impl BarApp {
                         if action_button(
                             ui,
                             p,
-                            "Use Device Code",
+                            self.language.text("bar.use_device_code"),
                             p.secondary_tint(),
                             true,
                             ButtonSpec::CHIP,
@@ -5581,7 +5703,7 @@ impl BarApp {
                     if summary.can_sign_out
                         && button(
                             ui,
-                            "Sign out",
+                            self.language.text("bar.sign_out"),
                             p.ghost_tint(),
                             Lead::None,
                             true,
@@ -5595,7 +5717,7 @@ impl BarApp {
                     }
                     if button(
                         ui,
-                        "Recheck",
+                        self.language.text("bar.recheck"),
                         p.ghost_tint(),
                         Lead::None,
                         true,
@@ -5609,7 +5731,7 @@ impl BarApp {
                 AuthStatus::Unknown => {
                     if button(
                         ui,
-                        "Recheck",
+                        self.language.text("bar.recheck"),
                         p.ghost_tint(),
                         Lead::None,
                         true,
@@ -5648,7 +5770,11 @@ impl BarApp {
         let audio_devices = &self.state.audio_devices;
         let loading_devices = self.state.audio_devices_loading;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Audio defaults").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.audio_defaults"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             if toggle_chip(ui, p, &mut s.mic, "Mic", true, false)
                 .on_hover_text("Enable microphone by default on Connect")
                 .clicked()
@@ -5656,33 +5782,58 @@ impl BarApp {
                 *save_immediate = true;
             }
             if cfg!(any(target_os = "linux", windows))
-                && toggle_chip(ui, p, &mut s.system_audio, "System audio", true, false)
-                    .on_hover_text("Share desktop playback by default on Connect or Wake")
-                    .clicked()
-            {
-                *save_immediate = true;
-            }
-            if toggle_chip(ui, p, &mut s.play_audio, "Play audio", true, false)
-                .on_hover_text("Play incoming WebRTC audio through the selected speaker")
+                && toggle_chip(
+                    ui,
+                    p,
+                    &mut s.system_audio,
+                    self.language.text("bar.system_audio"),
+                    true,
+                    false,
+                )
+                .on_hover_text("Share desktop playback by default on Connect or Wake")
                 .clicked()
             {
                 *save_immediate = true;
             }
-            if toggle_chip(ui, p, &mut s.speak_labels, "Speak labels", true, false)
-                .on_hover_text("Read ink labels locally (eSpeak NG on Linux, SAPI on Windows)")
-                .clicked()
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.play_audio,
+                self.language.text("bar.play_audio"),
+                true,
+                false,
+            )
+            .on_hover_text("Play incoming WebRTC audio through the selected speaker")
+            .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.speak_labels,
+                self.language.text("bar.speak_labels"),
+                true,
+                false,
+            )
+            .on_hover_text("Read ink labels locally (eSpeak NG on Linux, SAPI on Windows)")
+            .clicked()
             {
                 *save_immediate = true;
             }
         });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Audio devices").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.audio_devices"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if loading_devices {
-                    "Refreshing…"
+                    self.language.text("bar.refreshing")
                 } else {
-                    "Refresh"
+                    self.language.text("bar.refresh")
                 };
                 if button(
                     ui,
@@ -5704,7 +5855,7 @@ impl BarApp {
         if audio_device_picker(
             ui,
             p,
-            "Microphone",
+            self.language.text("bar.microphone"),
             "settings_mic_device",
             combo_width,
             &mut s.mic_device,
@@ -5715,7 +5866,7 @@ impl BarApp {
         if audio_device_picker(
             ui,
             p,
-            "Speaker",
+            self.language.text("bar.speaker"),
             "settings_speaker_device",
             combo_width,
             &mut s.speaker_device,
@@ -5774,7 +5925,7 @@ impl BarApp {
                 ui,
                 p,
                 &mut s.wake_enabled,
-                "Enabled by default",
+                self.language.text("bar.enabled_by_default"),
                 true,
                 false,
             )
@@ -5783,14 +5934,25 @@ impl BarApp {
             {
                 *save_immediate = true;
             }
-            if toggle_chip(ui, p, &mut s.wake_chimes, "Audio chimes", true, false)
-                .on_hover_text("Play local chimes when wake/stop phrases trigger")
-                .clicked()
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.wake_chimes,
+                self.language.text("bar.audio_chimes"),
+                true,
+                false,
+            )
+            .on_hover_text("Play local chimes when wake/stop phrases trigger")
+            .clicked()
             {
                 *save_immediate = true;
             }
             ui.add_space(8.0);
-            ui.label(RichText::new("Threshold").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.threshold"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             let thr_resp = ui.add(
                 egui::Slider::new(&mut s.wake_threshold, 0.05..=0.95)
                     .step_by(0.01)
@@ -5805,7 +5967,7 @@ impl BarApp {
 
         ui.columns(2, |cols| {
             cols[0].label(
-                RichText::new("Start phrases (one per line)")
+                RichText::new(self.language.text("bar.start_phrases_one_per_line"))
                     .size(11.5)
                     .color(p.muted),
             );
@@ -5824,7 +5986,7 @@ impl BarApp {
             }
 
             cols[1].label(
-                RichText::new("Stop phrases (one per line)")
+                RichText::new(self.language.text("bar.stop_phrases_one_per_line"))
                     .size(11.5)
                     .color(p.muted),
             );
@@ -5844,12 +6006,19 @@ impl BarApp {
         });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Model dir").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.model_dir"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             let dir_resp = ui.add_sized(
                 Vec2::new(ui.available_width(), 24.0),
                 TextEdit::singleline(&mut s.wake_model_dir)
                     .font(FontId::proportional(12.0))
-                    .hint_text(RichText::new("Default offline model cache").color(p.faint)),
+                    .hint_text(
+                        RichText::new(self.language.text("bar.default_offline_model_cache"))
+                            .color(p.faint),
+                    ),
             );
             if dir_resp.changed() {
                 *mark_debounced = true;
@@ -5865,7 +6034,7 @@ impl BarApp {
 
         if s.actions.is_empty() {
             ui.label(
-                RichText::new("No local @ff actions configured yet.")
+                RichText::new(self.language.text("bar.no_local_ff_actions_configured_yet"))
                     .size(12.0)
                     .color(p.muted),
             );
@@ -5902,7 +6071,7 @@ impl BarApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if button(
                                     ui,
-                                    "Remove",
+                                    self.language.text("bar.remove"),
                                     p.ghost_tint(),
                                     Lead::None,
                                     true,
@@ -5914,7 +6083,7 @@ impl BarApp {
                                 }
                                 if button(
                                     ui,
-                                    "Edit",
+                                    self.language.text("bar.edit"),
                                     p.ghost_tint(),
                                     Lead::None,
                                     true,
@@ -5942,7 +6111,7 @@ impl BarApp {
         let heading = if let Some(editing) = &s.editing_action {
             format!("Edit @ff {editing}")
         } else {
-            "Add @ff action".to_owned()
+            self.language.text("bar.add_ff_action").to_owned()
         };
         ui.label(RichText::new(heading).size(12.0).color(p.muted));
 
@@ -5964,9 +6133,9 @@ impl BarApp {
         });
         ui.horizontal(|ui| {
             let btn_label = if s.editing_action.is_some() {
-                "Update"
+                self.language.text("bar.update")
             } else {
-                "Add"
+                self.language.text("bar.add")
             };
             let has_draft = !s.action_name.trim().is_empty()
                 && !s.action_description.trim().is_empty()
@@ -5975,7 +6144,7 @@ impl BarApp {
                 if s.editing_action.is_some()
                     && button(
                         ui,
-                        "Cancel",
+                        self.language.text("session.cancel"),
                         p.ghost_tint(),
                         Lead::None,
                         true,
@@ -6032,11 +6201,23 @@ impl BarApp {
 
         ui.horizontal(|ui| {
             let (run_label, run_tint, run_lead) = if running {
-                ("Checking…", p.warning_tint(), Lead::Spinner)
+                (
+                    self.language.text("bar.checking"),
+                    p.warning_tint(),
+                    Lead::Spinner,
+                )
             } else if has_report {
-                ("Refresh", p.primary_tint(), Lead::None)
+                (
+                    self.language.text("bar.refresh"),
+                    p.primary_tint(),
+                    Lead::None,
+                )
             } else {
-                ("Run check", p.primary_tint(), Lead::None)
+                (
+                    self.language.text("bar.run_check"),
+                    p.primary_tint(),
+                    Lead::None,
+                )
             };
             if button(
                 ui,
@@ -6054,7 +6235,11 @@ impl BarApp {
                 run_clicked = true;
             }
 
-            let copy_label = if copied { "Copied" } else { "Copy diagnostics" };
+            let copy_label = if copied {
+                self.language.text("bar.copied")
+            } else {
+                self.language.text("bar.copy_diagnostics")
+            };
             let copy_tint = if copied {
                 p.ok_tint()
             } else {
@@ -6070,9 +6255,9 @@ impl BarApp {
             if has_report {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let details_label = if self.state.diagnostics.show_details {
-                        "Hide details"
+                        self.language.text("bar.hide_details")
                     } else {
-                        "All details"
+                        self.language.text("bar.all_details")
                     };
                     if button(
                         ui,
@@ -6913,59 +7098,69 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> e
     response.on_hover_text(hint)
 }
 
-fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Response {
+fn primary_session_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    state: &BarState,
+    language: Language,
+) -> egui::Response {
     if state.connection == ConnectionState::Disconnected {
         if state.sign_in.is_in_progress() {
             return button(
                 ui,
-                "Cancel",
+                language.text("session.cancel"),
                 p.warning_tint(),
                 Lead::Spinner,
                 true,
                 ButtonSpec::ACTION,
             )
-            .on_hover_text("Cancel ChatGPT sign-in");
+            .on_hover_text(language.text("bar.cancel_chatgpt_sign_in"));
         }
         if state.needs_sign_in() {
             return button(
                 ui,
-                "Sign in",
+                language.text("bar.sign_in"),
                 p.primary_tint(),
                 Lead::Dot { filled: false },
                 true,
                 ButtonSpec::ACTION,
             )
-            .on_hover_text("Sign in with ChatGPT to connect");
+            .on_hover_text(language.text("auth.required"));
         }
     }
-    session_button(ui, p, state.connection)
+    session_button(ui, p, state.connection, language)
 }
 
-fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
+fn session_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    state: ConnectionState,
+    language: Language,
+) -> egui::Response {
     let (label, tint, lead, hint) = match state {
         ConnectionState::Disconnected => (
-            "Connect",
+            language.text("session.connect"),
             p.primary_tint(),
             Lead::Dot { filled: false },
-            "Start a Skydive session",
+            language.text("bar.start_a_skydive_session"),
         ),
         ConnectionState::Connecting => (
-            "Cancel",
+            language.text("session.cancel"),
             p.warning_tint(),
             Lead::Spinner,
-            "Cancel the connection",
+            language.text("bar.cancel_the_connection"),
         ),
         ConnectionState::Connected => (
-            "Stop",
+            language.text("session.stop"),
             p.danger_tint(),
             Lead::Stop,
-            "Stop the session, release input and clear the overlay (Esc twice)",
+            language.text("session.stop_hint"),
         ),
         ConnectionState::Demo => (
-            "Stop",
+            language.text("session.stop"),
             p.danger_tint(),
             Lead::Stop,
-            "Stop the local overlay preview",
+            language.text("bar.stop_the_local_overlay_preview"),
         ),
     };
     button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)

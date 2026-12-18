@@ -1,6 +1,7 @@
 use super::*;
 
 fn review_timing(
+    language: Language,
     ui: &mut egui::Ui,
     p: &Palette,
     interval: &mut u64,
@@ -9,7 +10,11 @@ fn review_timing(
     mark_debounced: &mut bool,
 ) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Review every").size(12.0).color(p.muted));
+        ui.label(
+            RichText::new(language.text("bar.review_every"))
+                .size(12.0)
+                .color(p.muted),
+        );
         *mark_debounced |= ui
             .add(
                 egui::DragValue::new(interval)
@@ -32,13 +37,10 @@ fn review_timing(
         }
     });
     *save_immediate |= ui
-        .checkbox(
-            reports,
-            "Review sooner when Skydive reports progress (5 s minimum)",
-        )
+        .checkbox(reports, language.text("planner.review_on_progress"))
         .changed();
     ui.label(
-        RichText::new("Timing changes apply live. For a fixed interval, turn off earlier reviews. Typed corrections still take effect immediately.")
+        RichText::new(language.text("planner.timing_help"))
             .size(12.0)
             .color(p.muted),
     );
@@ -53,8 +55,13 @@ impl BarApp {
         let mut edit = false;
         ui.horizontal(|ui| {
             edit = ui
-                .link(RichText::new("Planner").size(12.0).strong().color(p.accent))
-                .on_hover_text("Open the Planner pane")
+                .link(
+                    RichText::new(self.language.text("bar.planner"))
+                        .size(12.0)
+                        .strong()
+                        .color(p.accent),
+                )
+                .on_hover_text(self.language.text("bar.open_the_planner_pane"))
                 .clicked();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.planner_pause_button(ui, status.paused);
@@ -97,16 +104,25 @@ impl BarApp {
     ) {
         let planner = &mut self.state.settings.planner;
         ui.label(
-            RichText::new("A parent Codex model receives your text, reviews shared frames and directs Skydive. Each turn uses additional account quota.")
+            RichText::new(self.language.text("planner.quota_notice"))
                 .size(12.5)
                 .color(p.text),
         );
         ui.horizontal(|ui| {
-            if toggle_chip(ui, p, &mut planner.enabled, "Direct Skydive", true, false).clicked() {
+            if toggle_chip(
+                ui,
+                p,
+                &mut planner.enabled,
+                self.language.text("bar.direct_skydive"),
+                true,
+                false,
+            )
+            .clicked()
+            {
                 *save_immediate = true;
             }
             ui.label(
-                RichText::new("Mode, model and prompt apply on the next connection.")
+                RichText::new(self.language.text("planner.apply_hint"))
                     .size(12.0)
                     .color(p.muted),
             );
@@ -114,17 +130,22 @@ impl BarApp {
         *save_immediate |= ui
             .checkbox(
                 &mut planner.use_audio_settings,
-                "Use normal microphone, system audio and wake settings in planner mode",
+                self.language.text("planner.audio_defaults"),
             )
             .on_hover_text("Leave off to start with text only. You can still opt in before connecting. Audio goes to Skydive only.")
             .changed();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Model").size(12.0).color(p.muted));
+            ui.label(
+                RichText::new(self.language.text("bar.model"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
             *mark_debounced |= ui
                 .add(TextEdit::singleline(&mut planner.model).desired_width(175.0))
                 .changed();
         });
         review_timing(
+            self.language,
             ui,
             p,
             &mut planner.interval_seconds,
@@ -133,7 +154,7 @@ impl BarApp {
             mark_debounced,
         );
         ui.label(
-            RichText::new("Persistent meta prompt for the parent")
+            RichText::new(self.language.text("planner.parent_prompt"))
                 .size(12.0)
                 .color(p.muted),
         );
@@ -147,7 +168,7 @@ impl BarApp {
             )
             .changed();
         ui.label(
-            RichText::new("Open Planner during a session to follow directives and reports.")
+            RichText::new(self.language.text("planner.empty_hint"))
                 .size(12.0)
                 .color(p.muted),
         );
@@ -166,14 +187,19 @@ impl BarApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Planner").size(14.0).strong().color(p.text));
+                    ui.label(
+                        RichText::new(self.language.text("bar.planner"))
+                            .size(14.0)
+                            .strong()
+                            .color(p.text),
+                    );
                     if let Some(status) = &self.state.planner_status {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             self.planner_pause_button(ui, status.paused);
                             defaults = action_button(
                                 ui,
                                 &p,
-                                "Defaults",
+                                self.language.text("bar.defaults"),
                                 p.ghost_tint(),
                                 true,
                                 ButtonSpec::CHIP,
@@ -192,9 +218,9 @@ impl BarApp {
                         });
                     } else {
                         let label = if self.state.live_planner == Some(true) {
-                            "Connecting…"
+                            self.language.text("bar.connecting")
                         } else {
-                            "For the next connection"
+                            self.language.text("bar.for_the_next_connection")
                         };
                         ui.label(RichText::new(label).size(12.0).color(p.muted));
                     }
@@ -236,7 +262,15 @@ impl BarApp {
                     let earlier = status.review_on_report;
                     let mut seconds = previous;
                     let mut reports = earlier;
-                    review_timing(ui, &p, &mut seconds, &mut reports, &mut save, &mut debounce);
+                    review_timing(
+                        self.language,
+                        ui,
+                        &p,
+                        &mut seconds,
+                        &mut reports,
+                        &mut save,
+                        &mut debounce,
+                    );
                     if previous != seconds || earlier != reports {
                         let change = if previous != seconds {
                             ReviewChange::IntervalSeconds(seconds)
@@ -271,9 +305,9 @@ impl BarApp {
 
     fn planner_pause_button(&self, ui: &mut egui::Ui, paused: bool) {
         let (label, command) = if paused {
-            ("Resume", "/planner resume")
+            (self.language.text("bar.resume"), "/planner resume")
         } else {
-            ("Pause", "/planner pause")
+            (self.language.text("bar.pause"), "/planner pause")
         };
         if action_button(
             ui,
